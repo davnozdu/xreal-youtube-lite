@@ -142,7 +142,11 @@ else
 fi
 
 if [ -n "$cookies" ]; then
-    if ! extract --simulate --mark-watched -- "$video_url"; then
+    if extract --simulate --mark-watched -- "$video_url"; then
+        if ! "$metadata" import-cookies "$cookies" >/dev/null; then
+            printf '%s\n' 'Updated browser cookies could not be saved.' >&2
+        fi
+    else
         printf '%s\n' 'YouTube history could not be updated.' >&2
     fi
 fi
