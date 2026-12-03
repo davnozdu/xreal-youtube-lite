@@ -1,27 +1,53 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 2 ] || { [ "$1" != describe ] && [ "$1" != play ]; }; then
-    printf '%s\n' 'Usage: xreal-yt describe|play VIDEO_URL_OR_ID' >&2
-    exit 2
+case "${1:-}:$#" in
+    login:1|import-cookies:2|describe:2|play:2) ;;
+    *)
+        printf '%s\n' 'Usage: xreal-yt login | import-cookies FILE | describe|play VIDEO_URL_OR_ID' >&2
+        exit 2 ;;
+esac
+
+base=$(CDPATH= cd "$(dirname "$0")" && pwd)
+metadata=${XREAL_YT_META:-"$base/xreal-yt-meta"}
+if [ ! -x "$metadata" ]; then
+    printf '%s\n' 'Build and install xreal-yt-meta first. See README.md.' >&2
+    exit 1
 fi
+export XREAL_YT_STATE=${XREAL_YT_STATE:-"$base/state"}
+case "$1" in
+    login|import-cookies) exec "$metadata" "$@" ;;
+esac
 
 action=$1
 video=$2
 case "$video" in
-    https://www.youtube.com/*|https://youtube.com/*|https://m.youtube.com/*|https://youtu.be/*) ;;
+    https://www.youtube.com/watch\?*|https://youtube.com/watch\?*|https://m.youtube.com/watch\?*)
+        query=${video#*\?}
+        query="&${query%%#*}"
+        video=${query#*&v=}
+        video=${video%%&*} ;;
+    https://www.youtube.com/shorts/*|https://youtube.com/shorts/*|https://m.youtube.com/shorts/*)
+        video=${video#*/shorts/}
+        video=${video%%[\?#]*} ;;
+    https://youtu.be/*)
+        video=${video#https://youtu.be/}
+        video=${video%%[\?#]*} ;;
+esac
+case "$video" in
     *[!A-Za-z0-9_-]*|'')
         printf '%s\n' 'Expected a YouTube HTTPS URL or video ID.' >&2
         exit 2 ;;
-    *)
-        if [ "${#video}" -ne 11 ]; then
-            printf '%s\n' 'Expected an 11-character YouTube video ID.' >&2
-            exit 2
-        fi
-        video="https://www.youtube.com/watch?v=$video" ;;
 esac
+if [ "${#video}" -ne 11 ]; then
+    printf '%s\n' 'Expected an 11-character YouTube video ID.' >&2
+    exit 2
+fi
 
-base=$(CDPATH= cd "$(dirname "$0")" && pwd)
+if [ "$action" = describe ]; then
+    exec "$metadata" "$video"
+fi
+
 extractor=${XREAL_YT_DLP:-"$base/runtime/yt-dlp_linux_aarch64"}
 quickjs=${XREAL_YT_QJS:-"$base/runtime/qjs"}
 if [ ! -x "$extractor" ] || [ ! -x "$quickjs" ]; then
@@ -33,9 +59,12 @@ extract() {
     if [ -n "${XREAL_YT_PROXY:-}" ]; then
         set -- --proxy "$XREAL_YT_PROXY" "$@"
     fi
+    if [ -n "${cookies:-}" ]; then
+        set -- --cookies "$cookies" "$@"
+    fi
     "$extractor" --ignore-config --no-plugin-dirs --no-cache-dir --no-playlist \
         --use-extractors youtube --no-js-runtimes --js-runtimes "quickjs:$quickjs" \
-        --socket-timeout 10 --retries 1 --extractor-retries 1 "$@" -- "$video"
+        --socket-timeout 10 --retries 1 --extractor-retries 1 "$@"
 }
 
 if [ "$action" = describe ]; then
@@ -49,20 +78,71 @@ if [ ! -x "$player" ]; then
     exit 1
 fi
 
-work=$(mktemp -d "${XREAL_YT_CACHE:-/media_data}/.xreal-yt.XXXXXX")
+cache=${XREAL_YT_CACHE:-/media_data}
+limit=$((192 * 1024 * 1024))
+if [ "$cache" = ram ]; then
+    cache=/tmp
+    limit=$((12 * 1024 * 1024))
+fi
+work=$(mktemp -d "$cache/.xreal-yt.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+cookies=
+if [ -r "$XREAL_YT_STATE/cookies.txt" ]; then
+    umask 077
+    cookies="$work/cookies.txt"
+    cp "$XREAL_YT_STATE/cookies.txt" "$cookies"
+fi
 
-# A single progressive MP4 needs no muxer, second audio connection, or transcoder.
-format='b[protocol=https][ext=mp4][vcodec^=avc1][acodec^=mp4a][fps>=1][fps<=60][height<=720]'
-extract --format "$format" --match-filter '!is_live' --max-filesize 128M \
-    --no-progress --output "$work/video.mp4"
+set --
+if [ "${XREAL_YT_SPONSORBLOCK:-0}" = 1 ]; then
+    set -- --sponsorblock-mark sponsor --no-embed-chapters
+fi
+video_url="https://www.youtube.com/watch?v=$video"
+if ! extract "$@" --dump-single-json --match-filter '!is_live' -- "$video_url" > "$work/formats.json"; then
+    [ "$#" -gt 0 ] || exit 1
+    printf '%s\n' 'Retrying format lookup without SponsorBlock.' >&2
+    extract --dump-single-json --match-filter '!is_live' -- "$video_url" > "$work/formats.json"
+fi
+if [ ! -s "$work/formats.json" ]; then
+    printf '%s\n' 'No recorded video was found.' >&2
+    exit 1
+fi
+format=$("$metadata" select "$work/formats.json" "$limit" "${XREAL_YT_FPS_MAX:-30}")
 
-if [ ! -s "$work/video.mp4" ]; then
-    printf '%s\n' 'No compatible video was saved within the 128 MiB limit.' >&2
+# A comma downloads each selected track as-is. The native player accepts its
+# audio separately, so a muxer never runs.
+(
+    ulimit -f "$((limit / 512))"
+    extract --load-info-json "$work/formats.json" --format "$format" \
+        --max-filesize "$limit" --no-progress --fixup never --output "$work/track.%(ext)s"
+)
+
+set -- --pause-pilot --hwdecode
+case "$format" in
+    *,*)
+        if [ ! -s "$work/track.m4a" ]; then
+            printf '%s\n' 'The original audio download did not complete.' >&2
+            exit 1
+        fi
+        set -- "$@" --audio-url "$work/track.m4a" ;;
+esac
+if [ ! -s "$work/track.mp4" ]; then
+    printf '%s\n' 'The H.264 download did not complete within the cache limit.' >&2
     exit 1
 fi
 
-"$player" --hwdecode "$work/video.mp4"
+export LD_LIBRARY_PATH="/lib:/usr/lib:/usrdata/pilot/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ "${XREAL_YT_SPONSORBLOCK:-0}" = 1 ]; then
+    "$metadata" play-with-sponsorblock "$work/formats.json" "$player" "$@" "$work/track.mp4"
+else
+    "$player" "$@" "$work/track.mp4"
+fi
+
+if [ -n "$cookies" ]; then
+    if ! extract --simulate --mark-watched -- "$video_url"; then
+        printf '%s\n' 'YouTube history could not be updated.' >&2
+    fi
+fi

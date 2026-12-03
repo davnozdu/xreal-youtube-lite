@@ -1,21 +1,23 @@
 # XREAL YouTube Lite
 
-Клиент для Linux ARM64 на XREAL One Pro. Принимает ссылку или ID одного ролика. Команда `describe` показывает название и описание. Команда `play` скачивает один MP4 на флеш-память очков и открывает его в штатном для проекта `xreal_miniplay`.
+Клиент для Linux ARM64 на XREAL One Pro. Принимает ссылку или ID одного ролика. Команда `describe` получает название и полное описание по HTTPS. После входа она использует YouTube Data API, а без учётной записи читает публичную страницу ролика. Она запускает небольшой нативный бинарник и выводит только текст. Команда `play` скачивает совместимые дорожки и открывает их в `xreal_miniplay` с аппаратным декодированием.
 
 ## Профиль воспроизведения
 
-- H.264 (AVC, `avc1`) и AAC (`mp4a`) в одном MP4 по HTTPS.
-- До 720p и 60 кадр/с. Потоки с неизвестной частотой кадров исключаются.
+- H.264 (AVC, `avc1`) и AAC (`mp4a`) по HTTPS. Если доступные 60 кадр/с идут отдельным MP4, плеер получает исходный M4A через `--audio-url`.
+- До 720p и по умолчанию до 30 кадр/с. Для проверки 60 кадр/с используйте `XREAL_YT_FPS_MAX=60`. Среди совместимых форматов приоритет у частоты кадров. Потоки с неизвестной частотой исключаются.
+- Если YouTube указывает языковые варианты, принимается только дорожка, отмеченная как оригинальная. Дубляж, аудиоописание и варианты DRC отбрасываются. У роликов без признаков языковых вариантов используется обычная AAC-дорожка.
 - Одна версия видео на весь ролик. Если исходный поток YouTube имеет переменный битрейт, MP4 сохраняет его.
-- Миниатюры, браузер, перекодирование, склейка дорожек и фоновый сервис не требуются. К моменту запуска плеера процесс извлечения и скачивания уже завершён.
-- Запуск после полной загрузки. Лимит загрузчика 128 МиБ. Если совместимого объединённого MP4 нет, команда завершится с ошибкой. Для многих роликов доступный объединённый вариант будет 360p.
+- Миниатюры, браузер, перекодирование, склейка дорожек и фоновый сервис не требуются. Извлечение форматов, выбор дорожек, скачивание и плеер выполняются по очереди.
+- Запуск после полной загрузки. На флеш-памяти действует лимит 192 МиБ на дорожку. Если для ролика нет подходящего H.264 и оригинального AAC, команда завершится с ошибкой.
 - YouTube отдаёт H.264. Определить, был ли конкретный поток закодирован библиотекой x264, по формату нельзя.
 
 ## Установка на очки
 
 1. Скопируйте `xreal-yt` в отдельную папку на флеш-памяти, например `/usrdata/opt/xreal-youtube-lite`.
-2. Вложенная папка `runtime/` должна содержать распакованный [yt-dlp Linux ARM64](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64.zip) (включая его `_internal/`) и [QuickJS-NG Linux ARM64](https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-linux-aarch64), переименованный в `qjs`. Файлы `xreal-yt`, `runtime/qjs` и `runtime/yt-dlp_linux_aarch64` должны быть исполняемыми.
-3. Для `play` нужен установленный [xreal_miniplay](https://github.com/davnozdu/xreal-one-pro-player). В текущей сборке лаунчера он находится в `/usrdata/opt/packages/player/xreal_miniplay`.
+2. Положите собранный ARM64-бинарник `xreal-yt-meta` рядом с `xreal-yt`. Он получает описание и проверяет форматы для воспроизведения.
+3. Для `play` вложенная папка `runtime/` должна содержать распакованный [yt-dlp Linux ARM64](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64.zip) (включая его `_internal/`) и [QuickJS-NG Linux ARM64](https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-linux-aarch64), переименованный в `qjs`. Файлы `xreal-yt`, `runtime/qjs` и `runtime/yt-dlp_linux_aarch64` должны быть исполняемыми.
+4. Для `play` нужен установленный [xreal_miniplay](https://github.com/davnozdu/xreal-one-pro-player). В текущей сборке лаунчера он находится в `/usrdata/opt/packages/player/xreal_miniplay`.
 
 ```sh
 cd /usrdata/opt/xreal-youtube-lite
@@ -23,6 +25,57 @@ cd /usrdata/opt/xreal-youtube-lite
 ./xreal-yt play aqz-KE-bpKQ
 ```
 
+При запуске из SSH закройте меню лаунчера. Плеер временно освобождает дисплей от Pilot и восстанавливает его после выхода.
+
 Очкам нужен доступ к YouTube по HTTPS и рабочий DNS. При подключении по USB ноутбук может предоставить сети очков шлюз или HTTPS-туннель. Для прокси с поддержкой CONNECT передайте его адрес в `XREAL_YT_PROXY`.
 
-Путь к плееру задаёт `XREAL_YT_PLAYER`, к исполняемым файлам — `XREAL_YT_DLP` и `XREAL_YT_QJS`. Временный MP4 лежит в `/media_data` (путь можно изменить через `XREAL_YT_CACHE`) и удаляется при выходе клиента. Используйте каталог на флеш-памяти, чтобы загрузка видео не занимала место в RAM.
+Путь к нативному описанию задаёт `XREAL_YT_META`. Путь к плееру задаёт `XREAL_YT_PLAYER`, к исполняемым файлам — `XREAL_YT_DLP` и `XREAL_YT_QJS`. По умолчанию временные файлы лежат на флеш-памяти в `/media_data`. Можно задать другой каталог через `XREAL_YT_CACHE` или указать `XREAL_YT_CACHE=ram` для коротких роликов. В режиме RAM клиент использует `/tmp` и ограничивает дорожки 12 МиБ каждая. Временные файлы удаляются при выходе клиента.
+
+## Учётная запись и история
+
+Для первого входа включите YouTube Data API в Google Cloud и используйте OAuth-клиент типа TVs and Limited Input devices. Введите выданный командой код в браузере по адресу с экрана.
+
+```sh
+XREAL_YT_CLIENT_ID=... XREAL_YT_CLIENT_SECRET=... ./xreal-yt login
+./xreal-yt import-cookies /path/to/cookies.txt
+```
+
+Команда сохраняет данные OAuth в `state/oauth.json` и обновляет токен автоматически. Файл Netscape cookies копируется в `state/cookies.txt`. Оба файла остаются на внутренней флеш-памяти и имеют права `0600`. Путь к каталогу можно изменить через `XREAL_YT_STATE`. Повторный вход нужен, если Google отзовёт доступ. Браузерные cookies могут потребовать нового экспорта после истечения сессии.
+
+OAuth используется для доступа к метаданным от имени учётной записи. Cookies позволяют `yt-dlp` работать с браузерной сессией и отмечать просмотр после успешного выхода плеера. Используйте cookies той же учётной записи. Отметка целого просмотра не хранит позицию воспроизведения.
+
+## SponsorBlock
+
+```sh
+XREAL_YT_SPONSORBLOCK=1 ./xreal-yt play VIDEO_ID
+```
+
+Список рекламных сегментов запрашивается при получении форматов. Плеер выполняет перемотку через свой канал управления. Дорожки не перезаписываются. Если запрос списка не удался, клиент повторяет получение форматов без SponsorBlock.
+
+## Сборка `xreal-yt-meta` на Mac
+
+Нужны Rust (rustup) и Zig. Цель `aarch64-unknown-linux-musl` даёт статический бинарник для очков.
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+cross_dir=$(mktemp -d)
+cat > "$cross_dir/arm64-cc" <<'SH'
+#!/bin/sh
+exec zig cc "$@" -target aarch64-linux-musl
+SH
+chmod +x "$cross_dir/arm64-cc"
+cat > "$cross_dir/arm64-ar" <<'SH'
+#!/bin/sh
+exec zig ar "$@"
+SH
+chmod +x "$cross_dir/arm64-ar"
+host_target=$(rustc -vV | sed -n 's/^host: //p')
+rust_lld="$(rustc --print sysroot)/lib/rustlib/$host_target/bin/rust-lld"
+CC_aarch64_unknown_linux_musl="$cross_dir/arm64-cc" \
+  AR_aarch64_unknown_linux_musl="$cross_dir/arm64-ar" \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$rust_lld" \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C linker-flavor=ld.lld' \
+  cargo build --release --locked --target aarch64-unknown-linux-musl
+```
+
+Бинарник находится в `target/aarch64-unknown-linux-musl/release/xreal-yt-meta`.

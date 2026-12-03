@@ -1,0 +1,240 @@
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+#[derive(Deserialize)]
+struct DeviceCode {
+    device_code: String,
+    user_code: String,
+    #[serde(alias = "verification_uri")]
+    verification_url: String,
+    expires_in: u64,
+    interval: u64,
+}
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Session {
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    access_token: String,
+    expires_at: u64,
+}
+
+pub fn state_dir() -> Result<PathBuf, Box<dyn Error>> {
+    Ok(std::env::var_os("XREAL_YT_STATE")
+        .ok_or("Missing XREAL_YT_STATE")?
+        .into())
+}
+
+pub fn private_write(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing state directory"))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .mode(0o600)
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = write(&mut file)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn read_session(path: &Path) -> Result<Option<Session>, Box<dyn Error>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(serde_json::from_reader(BufReader::new(file))?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_session(path: &Path, session: &Session) -> io::Result<()> {
+    private_write(path, |file| {
+        serde_json::to_writer(&mut *file, session)?;
+        file.flush()
+    })
+}
+
+fn post(
+    agent: &ureq::Agent,
+    url: &str,
+    values: &[(&str, &str)],
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let response = agent
+        .post(url)
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_form(values.iter().copied())?;
+    let result = serde_json::from_reader(response.into_body().into_reader().take(64 * 1024))?;
+    Ok(result)
+}
+
+fn now() -> Result<u64, Box<dyn Error>> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+pub fn login(agent: &ureq::Agent) -> Result<(), Box<dyn Error>> {
+    let path = state_dir()?.join("oauth.json");
+    if access_token(agent)?.is_some() {
+        println!("YouTube account is already connected.");
+        return Ok(());
+    }
+
+    let client_id = std::env::var("XREAL_YT_CLIENT_ID")
+        .map_err(|_| "Set XREAL_YT_CLIENT_ID for the first login")?;
+    let client_secret = std::env::var("XREAL_YT_CLIENT_SECRET")
+        .map_err(|_| "Set XREAL_YT_CLIENT_SECRET for the first login")?;
+    let code_json = post(
+        agent,
+        "https://oauth2.googleapis.com/device/code",
+        &[
+            ("client_id", &client_id),
+            ("scope", "https://www.googleapis.com/auth/youtube.readonly"),
+        ],
+    )?;
+    if let Some(error) = code_json.get("error").and_then(|value| value.as_str()) {
+        return Err(format!("OAuth device code: {error}").into());
+    }
+    let code: DeviceCode = serde_json::from_value(code_json)?;
+    println!(
+        "Open {} and enter code {}",
+        code.verification_url, code.user_code
+    );
+
+    let started = Instant::now();
+    let mut interval = Duration::from_secs(code.interval.max(1));
+    let lifetime = Duration::from_secs(code.expires_in);
+    while interval < lifetime.saturating_sub(started.elapsed()) {
+        std::thread::sleep(interval);
+        let token_json = post(
+            agent,
+            TOKEN_URL,
+            &[
+                ("client_id", &client_id),
+                ("client_secret", &client_secret),
+                ("device_code", &code.device_code),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ],
+        )?;
+        match token_json.get("error").and_then(|value| value.as_str()) {
+            Some("authorization_pending") => continue,
+            Some("slow_down") => {
+                interval = interval.saturating_add(Duration::from_secs(5));
+                continue;
+            }
+            Some(error) => return Err(format!("OAuth login: {error}").into()),
+            None => {
+                let token: Token = serde_json::from_value(token_json)?;
+                let session = Session {
+                    client_id,
+                    client_secret,
+                    refresh_token: token
+                        .refresh_token
+                        .ok_or("OAuth server did not issue a refresh token")?,
+                    access_token: token.access_token,
+                    expires_at: now()?.saturating_add(token.expires_in),
+                };
+                save_session(&path, &session)?;
+                println!("YouTube account connected and saved.");
+                return Ok(());
+            }
+        }
+    }
+
+    Err("The browser code expired. Run login again.".into())
+}
+
+pub fn access_token(agent: &ureq::Agent) -> Result<Option<String>, Box<dyn Error>> {
+    let path = state_dir()?.join("oauth.json");
+    let Some(mut session) = read_session(&path)? else {
+        return Ok(None);
+    };
+    if now()?.saturating_add(60) < session.expires_at {
+        return Ok(Some(session.access_token));
+    }
+    let token_json = post(
+        agent,
+        TOKEN_URL,
+        &[
+            ("client_id", &session.client_id),
+            ("client_secret", &session.client_secret),
+            ("refresh_token", &session.refresh_token),
+            ("grant_type", "refresh_token"),
+        ],
+    )?;
+    if let Some(error) = token_json.get("error").and_then(|value| value.as_str()) {
+        if error == "invalid_grant" {
+            return Ok(None);
+        }
+        return Err(format!("OAuth token refresh: {error}").into());
+    }
+    let token: Token = serde_json::from_value(token_json)?;
+    if let Some(refresh) = token.refresh_token {
+        session.refresh_token = refresh;
+    }
+    session.access_token = token.access_token;
+    session.expires_at = now()?.saturating_add(token.expires_in);
+    save_session(&path, &session)?;
+    Ok(Some(session.access_token))
+}
+
+pub fn describe(agent: &ureq::Agent, id: &str, token: &str) -> Result<(), Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct Response {
+        items: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        snippet: Snippet,
+    }
+    #[derive(Deserialize)]
+    struct Snippet {
+        title: String,
+        description: String,
+    }
+
+    let response = agent
+        .get("https://www.googleapis.com/youtube/v3/videos")
+        .header("Authorization", format!("Bearer {token}"))
+        .query("id", id)
+        .query("part", "snippet")
+        .query("fields", "items(snippet(title,description))")
+        .call()?;
+    let response: Response =
+        serde_json::from_reader(response.into_body().into_reader().take(64 * 1024))?;
+    let snippet = response
+        .items
+        .into_iter()
+        .next()
+        .ok_or("This account cannot view the video")?
+        .snippet;
+    println!("{}\n{}", snippet.title, snippet.description);
+    Ok(())
+}
