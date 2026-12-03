@@ -1,0 +1,68 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ] || { [ "$1" != describe ] && [ "$1" != play ]; }; then
+    printf '%s\n' 'Usage: xreal-yt describe|play VIDEO_URL_OR_ID' >&2
+    exit 2
+fi
+
+action=$1
+video=$2
+case "$video" in
+    https://www.youtube.com/*|https://youtube.com/*|https://m.youtube.com/*|https://youtu.be/*) ;;
+    *[!A-Za-z0-9_-]*|'')
+        printf '%s\n' 'Expected a YouTube HTTPS URL or video ID.' >&2
+        exit 2 ;;
+    *)
+        if [ "${#video}" -ne 11 ]; then
+            printf '%s\n' 'Expected an 11-character YouTube video ID.' >&2
+            exit 2
+        fi
+        video="https://www.youtube.com/watch?v=$video" ;;
+esac
+
+base=$(CDPATH= cd "$(dirname "$0")" && pwd)
+extractor=${XREAL_YT_DLP:-"$base/runtime/yt-dlp_linux_aarch64"}
+quickjs=${XREAL_YT_QJS:-"$base/runtime/qjs"}
+if [ ! -x "$extractor" ] || [ ! -x "$quickjs" ]; then
+    printf '%s\n' 'Set up the ARM64 yt-dlp and QuickJS runtime first. See README.md.' >&2
+    exit 1
+fi
+
+extract() {
+    if [ -n "${XREAL_YT_PROXY:-}" ]; then
+        set -- --proxy "$XREAL_YT_PROXY" "$@"
+    fi
+    "$extractor" --ignore-config --no-plugin-dirs --no-cache-dir --no-playlist \
+        --use-extractors youtube --no-js-runtimes --js-runtimes "quickjs:$quickjs" \
+        --socket-timeout 10 --retries 1 --extractor-retries 1 "$@" -- "$video"
+}
+
+if [ "$action" = describe ]; then
+    extract --simulate --ignore-no-formats-error --print '%(title)s' --print '%(description|)s'
+    exit
+fi
+
+player=${XREAL_YT_PLAYER:-/usrdata/opt/packages/player/xreal_miniplay}
+if [ ! -x "$player" ]; then
+    printf '%s\n' "Player is missing or not executable: $player" >&2
+    exit 1
+fi
+
+work=$(mktemp -d "${XREAL_YT_CACHE:-/media_data}/.xreal-yt.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# A single progressive MP4 needs no muxer, second audio connection, or transcoder.
+format='b[protocol=https][ext=mp4][vcodec^=avc1][acodec^=mp4a][fps>=1][fps<=60][height<=720]'
+extract --format "$format" --match-filter '!is_live' --max-filesize 128M \
+    --no-progress --output "$work/video.mp4"
+
+if [ ! -s "$work/video.mp4" ]; then
+    printf '%s\n' 'No compatible video was saved within the 128 MiB limit.' >&2
+    exit 1
+fi
+
+"$player" --hwdecode "$work/video.mp4"
