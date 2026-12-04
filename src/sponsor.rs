@@ -82,6 +82,7 @@ pub fn play(inventory: &str, program: &str, args: Vec<String>) -> io::Result<Exi
                 if commands.write_all(&seek).is_err() {
                     break;
                 }
+                eprintln!("SponsorBlock: seek to {target} ms");
                 last_skip = Some(target);
             }
         } else {

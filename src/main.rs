@@ -205,8 +205,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         config = config.proxy(Some(ureq::Proxy::new(&proxy)?));
     }
     let agent = ureq::Agent::new_with_config(config.build());
-    if id == "login" {
-        return auth::login(&agent);
+    if matches!(id.as_str(), "login" | "login-portal") {
+        return auth::login(&agent, id == "login-portal");
+    }
+    if id == "search" {
+        let query = args.next().ok_or("Missing search query")?;
+        let access = auth::access_token(&agent)?.ok_or("Sign in to search YouTube")?;
+        return auth::search(&agent, &query, &access);
     }
     if id.len() != 11
         || !id

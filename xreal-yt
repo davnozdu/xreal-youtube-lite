@@ -2,9 +2,9 @@
 set -eu
 
 case "${1:-}:$#" in
-    login:1|import-cookies:2|describe:2|play:2) ;;
+    login:1|login-portal:1|search:2|import-cookies:2|describe:2|play:2) ;;
     *)
-        printf '%s\n' 'Usage: xreal-yt login | import-cookies FILE | describe|play VIDEO_URL_OR_ID' >&2
+        printf '%s\n' 'Usage: xreal-yt login | import-cookies FILE | search QUERY | describe|play VIDEO_URL_OR_ID' >&2
         exit 2 ;;
 esac
 
@@ -16,8 +16,31 @@ if [ ! -x "$metadata" ]; then
 fi
 export XREAL_YT_STATE=${XREAL_YT_STATE:-"$base/state"}
 case "$1" in
-    login|import-cookies) exec "$metadata" "$@" ;;
+    login|login-portal|import-cookies) exec "$metadata" "$@" ;;
 esac
+
+# Search has no account dependency: without a signed-in session the account API
+# is skipped and yt-dlp's own YouTube search answers instead.
+if [ "$1" = search ]; then
+    [ -n "${2:-}" ] || { printf '%s\n' 'Missing search query' >&2; exit 2; }
+    query=$2
+    if "$metadata" search "$query"; then
+        exit 0
+    fi
+    extractor=${XREAL_YT_DLP:-"$base/runtime/yt-dlp_linux_aarch64"}
+    quickjs=${XREAL_YT_QJS:-"$base/runtime/qjs"}
+    if [ ! -x "$extractor" ] || [ ! -x "$quickjs" ]; then
+        printf '%s\n' 'Set up the ARM64 yt-dlp and QuickJS runtime first. See README.md.' >&2
+        exit 1
+    fi
+    tab=$(printf '\t')
+    set --
+    if [ -n "${XREAL_YT_PROXY:-}" ]; then set -- --proxy "$XREAL_YT_PROXY"; fi
+    exec "$extractor" --ignore-config --no-plugin-dirs --no-cache-dir --no-playlist \
+        --use-extractors youtube:search --no-js-runtimes --js-runtimes "quickjs:$quickjs" \
+        --socket-timeout 10 --retries 1 --flat-playlist --print "%(id)s${tab}%(title)s" \
+        "$@" -- "ytsearch8:$query"
+fi
 
 action=$1
 video=$2
@@ -66,11 +89,6 @@ extract() {
         --use-extractors youtube --no-js-runtimes --js-runtimes "quickjs:$quickjs" \
         --socket-timeout 10 --retries 1 --extractor-retries 1 "$@"
 }
-
-if [ "$action" = describe ]; then
-    extract --simulate --ignore-no-formats-error --print '%(title)s' --print '%(description|)s'
-    exit
-fi
 
 player=${XREAL_YT_PLAYER:-/usrdata/opt/packages/player/xreal_miniplay}
 if [ ! -x "$player" ]; then
@@ -135,18 +153,32 @@ if [ ! -s "$work/track.mp4" ]; then
 fi
 
 export LD_LIBRARY_PATH="/lib:/usr/lib:/usrdata/pilot/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ -n "${XREAL_YT_HANDOFF:-}" ]; then
+    : > "$XREAL_YT_HANDOFF/ready"
+    attempts=0
+    while [ ! -f "$XREAL_YT_HANDOFF/go" ]; do
+        [ "$attempts" -lt 15 ] || exit 1
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+fi
 if [ "${XREAL_YT_SPONSORBLOCK:-0}" = 1 ]; then
     "$metadata" play-with-sponsorblock "$work/formats.json" "$player" "$@" "$work/track.mp4"
 else
     "$player" "$@" "$work/track.mp4"
 fi
 
+# Marking the video watched re-runs yt-dlp against the account; it must not hold
+# the portal or the temporary work directory, so it runs in the background on
+# its own copy of the cookie jar (the EXIT trap removes $work).
 if [ -n "$cookies" ]; then
-    if extract --simulate --mark-watched -- "$video_url"; then
-        if ! "$metadata" import-cookies "$cookies" >/dev/null; then
-            printf '%s\n' 'Updated browser cookies could not be saved.' >&2
+    marker=$(mktemp /tmp/xreal-yt-mark.XXXXXX)
+    cp "$cookies" "$marker"
+    (
+        cookies=$marker
+        if extract --simulate --mark-watched -- "$video_url" >/dev/null 2>&1; then
+            "$metadata" import-cookies "$marker" >/dev/null 2>&1 || true
         fi
-    else
-        printf '%s\n' 'YouTube history could not be updated.' >&2
-    fi
+        rm -f "$marker"
+    ) </dev/null >/dev/null 2>&1 &
 fi
