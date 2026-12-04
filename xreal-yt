@@ -253,32 +253,15 @@ if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
         fi
         [ -n "$media" ] || continue
         handoff
-        # The menu can still be holding the display pool for a moment after the hand-off,
-        # and a start attempted in that window used to fall through to the download path,
-        # which picks whatever fits the size cap - in practice 480p, upscaled and jerky for
-        # the first half minute. Give the pool a few seconds to settle and try again before
-        # concluding that the height cannot start at all.
-        status=4
-        attempt=1
-        while [ "$attempt" -le 3 ]; do
-            stop_player
-            status=0
-            LD_PRELOAD=$preload XREAL_VO_SCALE=${XREAL_VO_SCALE:-1} \
-                XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
-                "$metadata" watch "$video" "$work/formats.json" "$player" --pause-pilot --hwdecode \
-                || status=$?
-            [ "$status" = 4 ] || break
-            attempt=$((attempt + 1))
-            [ "$attempt" -le 3 ] && sleep 2
-        done
+        stop_player
+        status=0
+        LD_PRELOAD=$preload XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
+            "$metadata" watch "$video" "$work/formats.json" "$player" --pause-pilot --hwdecode \
+            || status=$?
         [ "$status" = 4 ] || finish "$status"
-        printf '%s\n' "The ${height}p stream did not start after $attempt attempts." >&2
+        printf '%s\n' "The ${height}p stream did not start; lower XREAL_YT_MAX_HEIGHT to allow another height." >&2
     done
 fi
-
-# Last resort: a local copy. The size cap can force a lower height than the one asked for,
-# so say it out loud instead of silently playing a soft picture.
-printf '%s\n' "The ${XREAL_YT_MAX_HEIGHT:-1080}p stream did not start; downloading a local copy (capped at $((limit / 1048576)) MB, the height may be lower)." >&2
 
 format=$(XREAL_YT_MAX_HEIGHT=${XREAL_YT_MAX_HEIGHT:-1080} "$metadata" select "$work/formats.json" "$limit" \
     "${XREAL_YT_FPS_MAX:-30}")
@@ -307,5 +290,5 @@ fi
 handoff
 stop_player
 status=0
-LD_PRELOAD=$preload XREAL_VO_SCALE=${XREAL_VO_SCALE:-1} "$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
+LD_PRELOAD=$preload "$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
 finish "$status"
