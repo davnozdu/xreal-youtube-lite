@@ -51,7 +51,8 @@ fn parse_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
 
 /// Serves /v (video) and /a (audio) until the process exits.
 pub fn start(video: &str, audio: Option<&str>) -> io::Result<Proxy> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    /* No loopback on the glasses: listen everywhere and hand out our real address. */
+    let listener = TcpListener::bind(("0.0.0.0", 0))?;
     let port = listener.local_addr()?.port();
     let video_url = video.to_string();
     let audio_url = audio.map(|value| value.to_string());
@@ -66,8 +67,8 @@ pub fn start(video: &str, audio: Option<&str>) -> io::Result<Proxy> {
         }
     });
     Ok(Proxy {
-        video: format!("http://127.0.0.1:{port}/v"),
-        audio: audio.map(|_| format!("http://127.0.0.1:{port}/a")),
+        video: format!("http://{}:{port}/v", crate::local_ip()),
+        audio: audio.map(|_| format!("http://{}:{port}/a", crate::local_ip())),
     })
 }
 

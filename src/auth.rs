@@ -245,8 +245,8 @@ pub fn login(agent: &ureq::Agent, portal: bool) -> Result<(), Box<dyn Error>> {
 }
 
 pub struct Access {
-    token: String,
-    provider: Provider,
+    pub token: String,
+    pub provider: Provider,
 }
 
 pub fn access_token(agent: &ureq::Agent) -> Result<Option<Access>, Box<dyn Error>> {

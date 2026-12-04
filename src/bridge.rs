@@ -1,0 +1,540 @@
+//! A local stand-in for the NAS YouTube service (port 27200).
+//!
+//! The Plex-derived browser in `xreal_plex --youtube` already draws tabs, a 4x3
+//! thumbnail grid and pagination; it only needs a server that answers the same
+//! few XML endpoints the NAS service did. This module provides them on
+//! 127.0.0.1:27200, backed by InnerTube (through the signed-in TV client) and by
+//! yt-dlp for the playback URLs, which are then served through a byte-range
+//! proxy on this same listener (`/v/<token>`, `/a/<token>`).
+
+use crate::auth;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+use std::thread;
+
+const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (not Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+const TV_VERSION: &str = "7.20251120.13.00";
+
+type Streams = Mutex<HashMap<String, (String, Option<String>)>>;
+
+fn agent() -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false);
+    if let Ok(url) = std::env::var("XREAL_YT_PROXY") {
+        if !url.is_empty() {
+            if let Ok(proxy) = ureq::Proxy::new(&url) {
+                config = config.proxy(Some(proxy));
+            }
+        }
+    }
+    config.build().new_agent()
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn text_of(node: &Value) -> String {
+    if let Some(simple) = node.get("simpleText").and_then(Value::as_str) {
+        return simple.to_string();
+    }
+    node.pointer("/runs/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Walks the response and collects every video card, whatever the renderer name.
+fn collect(node: &Value, out: &mut Vec<(String, String, String, String, i64)>) {
+    if out.len() >= 60 {
+        return;
+    }
+    if let Some(fields) = node.as_object() {
+        for (key, value) in fields {
+            if key.ends_with("Renderer") && value.is_object() {
+                if let Some(id) = value
+                    .get("videoId")
+                    .or_else(|| value.get("contentId"))
+                    .and_then(Value::as_str)
+                {
+                    if id.len() == 11 {
+                        let title = value
+                            .get("title")
+                            .or_else(|| value.get("headline"))
+                            .map(text_of)
+                            .unwrap_or_default();
+                        let channel = value
+                            .get("longBylineText")
+                            .or_else(|| value.get("shortBylineText"))
+                            .or_else(|| value.get("ownerText"))
+                            .map(text_of)
+                            .unwrap_or_default();
+                        let length = value
+                            .get("lengthText")
+                            .or_else(|| value.get("durationText"))
+                            .or_else(|| value.get("length"))
+                            .map(text_of)
+                            .unwrap_or_default();
+                        let thumb = value
+                            .pointer("/thumbnail/thumbnails/0/url")
+                            .or_else(|| value.pointer("/thumbnail/0/url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let mut duration_ms = 0;
+                        let parts: Vec<&str> = length.split(':').collect();
+                        let mut seconds = 0i64;
+                        let mut valid = !parts.is_empty();
+                        for part in &parts {
+                            match part.trim().parse::<i64>() {
+                                Ok(value) => seconds = seconds * 60 + value,
+                                Err(_) => valid = false,
+                            }
+                        }
+                        if valid {
+                            duration_ms = seconds * 1000;
+                        }
+                        if !title.is_empty() {
+                            out.push((id.to_string(), title, channel, thumb, duration_ms));
+                        }
+                    }
+                }
+            }
+            collect(value, out);
+        }
+    } else if let Some(items) = node.as_array() {
+        for item in items {
+            collect(item, out);
+        }
+    }
+}
+
+fn browse(agent: &ureq::Agent, browse_id: &str, token: Option<&str>) -> Result<Value, String> {
+    let mut body = serde_json::json!({
+        "context": {"client": {"clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": "en", "gl": "US"}},
+        "browseId": browse_id
+    });
+    if let Some(token) = token {
+        body["context"]["client"]["clientName"] = serde_json::json!("TVHTML5");
+        let _ = token;
+    }
+    let mut request = agent
+        .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", TV_UA)
+        .header("X-YouTube-Client-Name", "7")
+        .header("X-YouTube-Client-Version", TV_VERSION)
+        .header("Origin", "https://www.youtube.com");
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = request.send(body.to_string()).map_err(|error| error.to_string())?;
+    serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
+        .map_err(|error| error.to_string())
+}
+
+fn search(agent: &ureq::Agent, query: &str, token: Option<&str>) -> Result<Value, String> {
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": "en", "gl": "US"}},
+        "query": query
+    });
+    let mut request = agent
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", TV_UA)
+        .header("X-YouTube-Client-Name", "7")
+        .header("X-YouTube-Client-Version", TV_VERSION)
+        .header("Origin", "https://www.youtube.com");
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = request.send(body.to_string()).map_err(|error| error.to_string())?;
+    serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
+        .map_err(|error| error.to_string())
+}
+
+/// Anonymous search still works through the web client; the TV one needs a
+/// session and answers with an empty page instead.
+fn web_search(agent: &ureq::Agent, query: &str) -> Result<Value, String> {
+    let body = serde_json::json!({
+        "context": {"client": {"clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "en", "gl": "US"}},
+        "query": query
+    });
+    let response = agent
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36")
+        .header("X-YouTube-Client-Name", "1")
+        .header("X-YouTube-Client-Version", "2.20250101.00.00")
+        .header("Origin", "https://www.youtube.com")
+        .send(body.to_string())
+        .map_err(|error| error.to_string())?;
+    serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
+        .map_err(|error| error.to_string())
+}
+
+fn list_xml(items: &[(String, String, String, String, i64)]) -> String {
+    let mut xml = String::from("<MediaContainer>");
+    for (id, title, channel, thumb, duration) in items {
+        let thumb_attr = if thumb.is_empty() {
+            String::new()
+        } else {
+            format!("/thumb?u={}", thumb.replace('%', "%25").replace(' ', "%20"))
+        };
+        xml.push_str(&format!(
+            "<Video type=\"episode\" key=\"{id}\" ratingKey=\"{id}\" title=\"{}\" grandparentTitle=\"{}\" summary=\"{}\" thumb=\"{}\" duration=\"{}\"/>",
+            escape(title),
+            escape(channel),
+            escape(channel),
+            escape(&thumb_attr),
+            duration
+        ));
+    }
+    xml.push_str("</MediaContainer>");
+    xml
+}
+
+fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> Option<(String, Option<String>)> {
+    let ytdlp = std::env::var("XREAL_YT_DLP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| state.parent().unwrap_or(&state).join("runtime/yt-dlp_linux_aarch64"));
+    let format = format!(
+        "bv*[vcodec^=avc1][height<={max_height}]+ba[acodec^=mp4a]/b[height<={max_height}]/b"
+    );
+    let mut command = Command::new(&ytdlp);
+    command
+        .arg("--no-warnings")
+        .arg("-f")
+        .arg(format)
+        .arg("--dump-single-json")
+        .arg("--no-progress")
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+    if state.join("cookies.txt").exists() {
+        command.arg("--cookies").arg(state.join("cookies.txt"));
+    }
+    if let Ok(proxy) = std::env::var("XREAL_YT_PROXY") {
+        if !proxy.is_empty() {
+            command.arg("--proxy").arg(proxy);
+        }
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut video = None;
+    let mut audio = None;
+    if let Some(parts) = data.get("requested_formats").and_then(Value::as_array) {
+        for part in parts {
+            let url = part.get("url").and_then(Value::as_str)?;
+            let is_audio = part.get("vcodec").and_then(Value::as_str) == Some("none");
+            if is_audio {
+                audio = Some(url.to_string());
+            } else {
+                video = Some(url.to_string());
+            }
+        }
+    }
+    if video.is_none() {
+        video = data.get("url").and_then(Value::as_str).map(str::to_string);
+    }
+    let _ = agent;
+    video.map(|url| (url, audio))
+}
+
+fn handle(mut stream: TcpStream, state: &PathBuf, streams: &Streams) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut range = None;
+    let mut user_agent = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            match name.to_ascii_lowercase().as_str() {
+                "range" => range = Some(value.trim().to_string()),
+                "user-agent" => user_agent = value.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    let _ = user_agent;
+    let agent = agent();
+
+    if path.starts_with("/v/") || path.starts_with("/a/") {
+        let audio = path.starts_with("/a/");
+        let token = path.rsplit('/').next().unwrap_or("").to_string();
+        let upstream = {
+            let map = streams.lock().unwrap();
+            map.get(&token).and_then(|(video, audio_url)| {
+                if audio {
+                    audio_url.clone()
+                } else {
+                    Some(video.clone())
+                }
+            })
+        };
+        let Some(upstream) = upstream else {
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            return Ok(());
+        };
+        return proxy_body(stream, &agent, &upstream, range.as_deref());
+    }
+
+    let (route, query) = match path.split_once('?') {
+        Some((route, query)) => (route.to_string(), query.to_string()),
+        None => (path.clone(), String::new()),
+    };
+    let param = |name: &str| -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| percent_decode(value))
+        })
+    };
+
+    let body: Vec<u8> = match route.as_str() {
+        "/tabs" => {
+            let xml = "<MediaContainer>\
+                <Directory title=\"Рекомендованные\" key=\"/home\"/>\
+                <Directory title=\"Подписки\" key=\"/subs\"/>\
+                <Directory title=\"История\" key=\"/history\"/>\
+                <Directory title=\"Музыка\" key=\"/music\"/>\
+                <Directory title=\"В тренде\" key=\"/trending\"/>\
+                </MediaContainer>";
+            xml.as_bytes().to_vec()
+        }
+        "/thumb" => {
+            let Some(target) = param("u") else {
+                return empty(stream, 400);
+            };
+            let response = match agent.get(&target).header("User-Agent", TV_UA).call() {
+                Ok(response) => response,
+                Err(error) => return empty(stream, 502),
+            };
+            let mut data = Vec::new();
+            let _ = response.into_body().into_reader().read_to_end(&mut data);
+            return respond(stream, 200, "image/jpeg", &data);
+        }
+        "/play" => return empty(stream, 404),
+        route if route.starts_with("/play/") => {
+            let id = route.trim_start_matches("/play/").to_string();
+            let max_height: i32 = param("max")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1080);
+            let Some((video, audio)) = resolve(&agent, state, &id, max_height) else {
+                return empty(stream, 502);
+            };
+            let token = format!("{:x}", fnv(&id) ^ std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.subsec_nanos() as u64)
+                .unwrap_or(1));
+            streams
+                .lock()
+                .unwrap()
+                .insert(token.clone(), (video, audio.clone()));
+            let xml = format!(
+                "<MediaContainer><Play video=\"/v/{token}\"{}/></MediaContainer>",
+                match a_of(&audio) {
+                    Some(_) => format!(" audio=\"/a/{token}\""),
+                    None => String::new(),
+                }
+            );
+            xml.into_bytes()
+        }
+        _ => {
+            let token = auth::access_token(&agent).ok().flatten();
+            let token = token.as_ref().map(|access| access.token.as_str());
+            let result = match route.as_str() {
+                "/home" => browse(&agent, "FEwhat_to_watch", token),
+                "/subs" => browse(&agent, "FEsubscriptions", token),
+                "/history" => browse(&agent, "FEhistory", token),
+                "/music" => browse(&agent, "FEmusic_home", token),
+                "/trending" => browse(&agent, "FEtrending", token),
+                "/search" => match token {
+                    Some(_) => search(&agent, &param("q").unwrap_or_default(), token),
+                    None => web_search(&agent, &param("q").unwrap_or_default()),
+                },
+                _ => return empty(stream, 404),
+            };
+            match result {
+                Ok(data) => {
+                    let mut items = Vec::new();
+                    collect(&data, &mut items);
+                    list_xml(&items).into_bytes()
+                }
+                Err(error) => {
+                    let xml = format!(
+                        "<MediaContainer><Directory title=\"{}\" key=\"/home\"/></MediaContainer>",
+                        escape(&format!("Ошибка: {error}"))
+                    );
+                    xml.into_bytes()
+                }
+            }
+        }
+    };
+    respond(stream, 200, "text/xml; charset=utf-8", &body)
+}
+
+fn a_of(audio: &Option<String>) -> Option<&String> {
+    audio.as_ref()
+}
+
+fn fnv(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn empty(mut stream: TcpStream, status: u16) -> std::io::Result<()> {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    Ok(())
+}
+
+fn respond(mut stream: TcpStream, status: u16, kind: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)
+}
+
+fn proxy_body(
+    mut stream: TcpStream,
+    agent: &ureq::Agent,
+    upstream: &str,
+    range: Option<&str>,
+) -> std::io::Result<()> {
+    let mut call = agent
+        .get(upstream)
+        .header("User-Agent", TV_UA)
+        .header("Accept-Encoding", "identity");
+    if let Some(range) = range {
+        call = call.header("Range", range);
+    }
+    let response = match call.call() {
+        Ok(response) => response,
+        Err(error) => {
+            let body = format!("upstream: {error}");
+            return respond(stream, 502, "text/plain", body.as_bytes());
+        }
+    };
+    let status = response.status().as_u16();
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status,
+        response.status().canonical_reason().unwrap_or("Unknown")
+    );
+    for name in ["content-type", "content-length", "content-range"] {
+        if let Some(value) = response.headers().get(name).and_then(|value| value.to_str().ok()) {
+            let title = match name {
+                "content-type" => "Content-Type",
+                "content-length" => "Content-Length",
+                _ => "Content-Range",
+            };
+            head.push_str(&format!("{title}: {value}\r\n"));
+        }
+    }
+    head.push_str("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    if status == 416 {
+        return Ok(());
+    }
+    let mut body = response.into_body().into_reader();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match body.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if stream.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Serves the endpoints the Plex-derived YouTube browser expects.
+pub fn serve(state: PathBuf, port: u16) -> std::io::Result<()> {
+    /* The device has no loopback address (bind 127.0.0.1 gives EADDRNOTAVAIL),
+       so listen on every interface and advertise the address we really have. */
+    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    println!("URL=http://{}:{port}", crate::local_ip());
+    let streams: Streams = Mutex::new(HashMap::new());
+    let streams = std::sync::Arc::new(streams);
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else { continue };
+        let state = state.clone();
+        let streams = streams.clone();
+        thread::spawn(move || {
+            let _ = handle(stream, &state, &streams);
+        });
+    }
+    Ok(())
+}

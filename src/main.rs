@@ -1,4 +1,21 @@
 mod auth;
+mod bridge;
+
+/// The address to advertise to ourselves: loopback is not configured on the
+/// glasses, so ask the routing table which source address it would use.
+pub fn local_ip() -> String {
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:53").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                let ip = addr.ip().to_string();
+                if ip != "0.0.0.0" {
+                    return ip;
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
 mod player;
 mod proxy;
 mod sponsor;
@@ -230,6 +247,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
         let access = auth::access_token(&agent)?.ok_or("Sign in on YouTube Local first")?;
         return auth::account_history(&agent, &access);
+    }
+    if id == "serve" {
+        let port = args
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(27200);
+        let state = auth::state_dir()?;
+        return bridge::serve(state, port).map_err(|error| error.into());
     }
     if id == "history" {
         let state = auth::state_dir()?;
