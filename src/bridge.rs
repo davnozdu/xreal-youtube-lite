@@ -501,6 +501,11 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
         .arg("--no-warnings")
         .arg("-f")
         .arg(format)
+        /* Same rule as the on-device selector: at the requested height take the cheapest
+         * H.264 + AAC pair. Two 1080p renditions look identical on this panel, but the
+         * proxy pays for every extra bit and googlevideo delivers close to real time. */
+        .arg("--format-sort")
+        .arg(format!("res:{max_height},+tbr"))
         .arg("--dump-single-json")
         .arg("--no-progress")
         /* Without a network these two turn a five-minute stall into a quick failure. */
