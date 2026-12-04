@@ -145,8 +145,6 @@ if [ ! -s "$work/formats.json" ]; then
     printf '%s\n' 'No recorded video was found.' >&2
     exit 1
 fi
-format=$("$metadata" select "$work/formats.json" "$limit" "${XREAL_YT_FPS_MAX:-30}")
-
 export LD_LIBRARY_PATH="/lib:/usr/lib:/usrdata/pilot/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # The portal closes its screen and lets pilot go only after this hand-off, so it
@@ -189,29 +187,31 @@ for stale in $(pidof xreal_miniplay); do
     kill "$stale" 2>/dev/null || true
 done
 
-# yt-dlp hands out the signed googlevideo URLs; the player opens them directly
-# over HTTPS and starts on the first buffered seconds instead of waiting for the
-# whole file. Resume position, pause bookkeeping and SponsorBlock live in
-# xreal-yt-meta watch, which also owns the player process.
 if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
-    media=
-    audio=
-    if urls=$(extract --load-info-json "$work/formats.json" --format "$format" -g); then
-        media=$(printf '%s\n' "$urls" | sed -n '1p')
-        audio=$(printf '%s\n' "$urls" | sed -n '2p')
-    fi
-    if [ -n "$media" ]; then
-        set -- --pause-pilot --hwdecode
+    # 1080p is the default; 720p is the retry when the display pool cannot hold a
+    # 1080p frame (the launcher or another app may still own it).
+    for height in "${XREAL_YT_MAX_HEIGHT:-1080}" 720; do
+        fmt=$(XREAL_YT_MAX_HEIGHT=$height "$metadata" select "$work/formats.json" "$limit" \
+            "${XREAL_YT_FPS_MAX:-30}" 2>/dev/null) || continue
+        media=
+        audio=
+        if urls=$(extract --load-info-json "$work/formats.json" --format "$fmt" -g); then
+            media=$(printf '%s\n' "$urls" | sed -n '1p')
+            audio=$(printf '%s\n' "$urls" | sed -n '2p')
+        fi
+        [ -n "$media" ] || continue
         handoff
         status=0
         XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
-            "$metadata" watch "$video" "$work/formats.json" "$player" "$@" || status=$?
-        if [ "$status" != 4 ]; then
-            finish "$status"
-        fi
-        printf '%s\n' 'The stream did not start, downloading the video instead.' >&2
-    fi
+            "$metadata" watch "$video" "$work/formats.json" "$player" --pause-pilot --hwdecode \
+            || status=$?
+        [ "$status" = 4 ] || finish "$status"
+        printf '%s\n' "The ${height}p stream did not start." >&2
+    done
 fi
+
+format=$(XREAL_YT_MAX_HEIGHT=${XREAL_YT_MAX_HEIGHT:-1080} "$metadata" select "$work/formats.json" "$limit" \
+    "${XREAL_YT_FPS_MAX:-30}")
 
 # A comma downloads each selected track as-is. The native player accepts its
 # audio separately, so a muxer never runs.

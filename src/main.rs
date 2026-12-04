@@ -80,6 +80,7 @@ fn select_tracks(
     inventory: &Inventory,
     limit: u64,
     max_fps: f64,
+    max_height: u16,
 ) -> Result<(&str, Option<&str>), Box<dyn Error>> {
     // yt-dlp marks the original rendition with language_preference = 10 only when
     // the video actually has dubs or audio descriptions. A plain video carries no
@@ -148,7 +149,7 @@ fn select_tracks(
                 && format.fps.is_some_and(|fps| (1.0..=120.0).contains(&fps))
                 && format
                     .height
-                    .is_some_and(|height| (1..=MAX_HEIGHT).contains(&height))
+                    .is_some_and(|height| (1..=max_height).contains(&height))
                 && (original_audio(format)
                     || (audio.is_some() && format.acodec.as_deref() == Some("none")))
         })
@@ -235,7 +236,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("The frame rate limit must be between 1 and 60".into());
         }
         let inventory = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-        let (video, audio) = select_tracks(&inventory, limit, f64::from(max_fps))?;
+        let max_height = std::env::var("XREAL_YT_MAX_HEIGHT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(MAX_HEIGHT)
+            .clamp(144, MAX_HEIGHT);
+        let (video, audio) = select_tracks(&inventory, limit, f64::from(max_fps), max_height)?;
         match audio {
             Some(audio) => println!("{video},{audio}"),
             None => println!("{video}"),
@@ -291,7 +297,7 @@ mod tests {
           {"format_id":"140","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en","language_preference":-1}
         ]}"#).unwrap();
         assert_eq!(
-            select_tracks(&inventory, u64::MAX, 30.0).unwrap(),
+            select_tracks(&inventory, u64::MAX, 30.0, MAX_HEIGHT).unwrap(),
             ("137", Some("140"))
         );
         // A 60 fps upload only offers 1080p as 1080p60: resolution still wins.
@@ -301,7 +307,7 @@ mod tests {
           {"format_id":"140","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en","language_preference":-1}
         ]}"#).unwrap();
         assert_eq!(
-            select_tracks(&inventory, u64::MAX, 30.0).unwrap(),
+            select_tracks(&inventory, u64::MAX, 30.0, MAX_HEIGHT).unwrap(),
             ("137", Some("140"))
         );
     }
@@ -316,7 +322,7 @@ mod tests {
           {"format_id":"140","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en","language_preference":-1}
         ]}"#).unwrap();
         assert_eq!(
-            select_tracks(&inventory, u64::MAX, 30.0).unwrap(),
+            select_tracks(&inventory, u64::MAX, 30.0, MAX_HEIGHT).unwrap(),
             ("136", Some("140"))
         );
     }
@@ -329,14 +335,14 @@ mod tests {
           {"format_id":"dub","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"de","language_preference":-1}
         ]}"#).unwrap();
         assert_eq!(
-            select_tracks(&inventory, 2_000_000, 30.0).unwrap(),
+            select_tracks(&inventory, 2_000_000, 30.0, MAX_HEIGHT).unwrap(),
             ("137", Some("original"))
         );
         let mut inventory = inventory;
         inventory
             .formats
             .retain(|format| format.format_id != "original");
-        assert!(select_tracks(&inventory, 2_000_000, 30.0).is_err());
+        assert!(select_tracks(&inventory, 2_000_000, 30.0, MAX_HEIGHT).is_err());
     }
 
     #[test]
@@ -364,13 +370,13 @@ mod tests {
           {"format_id":"unmarked","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2"}
         ]}"#).unwrap();
         assert_eq!(
-            select_tracks(&inventory, u64::MAX, 60.0).unwrap(),
+            select_tracks(&inventory, u64::MAX, 60.0, MAX_HEIGHT).unwrap(),
             ("720p60", Some("original"))
         );
         let mut inventory = inventory;
         inventory.formats.retain(|format| {
             format.format_id != "original" && format.format_id != "unmarked"
         });
-        assert!(select_tracks(&inventory, u64::MAX, 60.0).is_err());
+        assert!(select_tracks(&inventory, u64::MAX, 60.0, MAX_HEIGHT).is_err());
     }
 }
