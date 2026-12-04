@@ -15,6 +15,16 @@ struct Saved {
     position_ms: i64,
     #[serde(default)]
     duration_ms: i64,
+    /// Kept so the on-glasses history can list a title without a network call.
+    #[serde(default)]
+    title: String,
+    /// Unix milliseconds of the last save; the history is sorted by this.
+    #[serde(default)]
+    updated_ms: i64,
+    /// Set when the video was watched to the end, so it stays in the history
+    /// without being resumed.
+    #[serde(default)]
+    watched: bool,
 }
 
 type Positions = BTreeMap<String, Saved>;
@@ -52,6 +62,7 @@ pub fn watch(
     player: &str,
     args: &[String],
     state: &Path,
+    title: &str,
 ) -> io::Result<i32> {
     let ranges = sponsor::ranges(inventory)?;
     let path = state.join("positions.json");
@@ -139,7 +150,7 @@ pub fn watch(
             last_skip = None;
         }
         if phase == 2 || (phase == 1 && saved_at.elapsed() >= Duration::from_secs(5)) {
-            remember(&mut positions, video, position, duration);
+            remember(&mut positions, video, title, position, duration);
             save(&path, &positions);
             saved_at = Instant::now();
         }
@@ -147,7 +158,7 @@ pub fn watch(
     drop(commands);
     drop(statuses);
     let status = child.wait()?;
-    remember(&mut positions, video, position, duration);
+    remember(&mut positions, video, title, position, duration);
     save(&path, &positions);
     if !played && !status.success() {
         return Ok(4);
@@ -155,20 +166,61 @@ pub fn watch(
     Ok(status.code().unwrap_or(1))
 }
 
-fn remember(positions: &mut Positions, video: &str, position: i64, duration: i64) {
-    if duration > 0 && position >= duration - CLOSE_TO_END_MS {
-        positions.remove(video);
+fn remember(positions: &mut Positions, video: &str, title: &str, position: i64, duration: i64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let entry = positions.entry(video.to_string()).or_default();
+    if !title.is_empty() {
+        entry.title = title.to_string();
+    }
+    entry.duration_ms = if duration > 0 { duration } else { entry.duration_ms };
+    entry.updated_ms = now;
+    if entry.duration_ms > 0 && position >= entry.duration_ms - CLOSE_TO_END_MS {
+        // Finished: keep it in the history, but there is nothing to resume.
+        entry.watched = true;
+        entry.position_ms = 0;
         return;
     }
     if position <= RESUME_AFTER_MS {
-        positions.remove(video);
+        if entry.watched {
+            entry.position_ms = 0;
+        } else if entry.duration_ms == 0 {
+            positions.remove(video);
+        } else {
+            entry.position_ms = position.max(0);
+        }
         return;
     }
-    positions.insert(
-        video.to_string(),
-        Saved {
-            position_ms: position,
-            duration_ms: duration,
-        },
-    );
+    entry.watched = false;
+    entry.position_ms = position;
+}
+
+fn stamp(ms: i64) -> String {
+    let seconds = ms.max(0) / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// One line per video, newest first: `id\ttitle — 12:34 / 45:00`.
+pub fn history(state: &Path) -> String {
+    let positions = load(&state.join("positions.json"));
+    let mut entries: Vec<_> = positions.iter().collect();
+    entries.sort_by_key(|(_, saved)| -saved.updated_ms);
+    let mut out = String::new();
+    for (id, saved) in entries.into_iter().take(40) {
+        let title = if saved.title.is_empty() { id.as_str() } else { saved.title.as_str() };
+        let progress = if saved.watched || saved.duration_ms == 0 {
+            if saved.watched { "watched".to_string() } else { String::new() }
+        } else {
+            format!("{} / {}", stamp(saved.position_ms), stamp(saved.duration_ms))
+        };
+        let suffix = if progress.is_empty() { String::new() } else { format!("  —  {progress}") };
+        out.push_str(id);
+        out.push('\t');
+        out.push_str(title);
+        out.push_str(&suffix);
+        out.push('\n');
+    }
+    out
 }

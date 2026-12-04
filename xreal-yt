@@ -2,9 +2,9 @@
 set -eu
 
 case "${1:-}:$#" in
-    login:1|login-portal:1|search:2|import-cookies:2|describe:2|play:2) ;;
+    login:1|login-portal:1|history:1|search:2|import-cookies:2|describe:2|play:2) ;;
     *)
-        printf '%s\n' 'Usage: xreal-yt login | import-cookies FILE | search QUERY | describe|play VIDEO_URL_OR_ID' >&2
+        printf '%s\n' 'Usage: xreal-yt login | history | import-cookies FILE | search QUERY | describe|play VIDEO_URL_OR_ID' >&2
         exit 2 ;;
 esac
 
@@ -16,7 +16,7 @@ if [ ! -x "$metadata" ]; then
 fi
 export XREAL_YT_STATE=${XREAL_YT_STATE:-"$base/state"}
 case "$1" in
-    login|login-portal|import-cookies) exec "$metadata" "$@" ;;
+    login|login-portal|history|import-cookies) exec "$metadata" "$@" ;;
 esac
 
 # Search has no account dependency: without a signed-in session the account API
@@ -105,11 +105,14 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+# yt-dlp rewrites the cookie jar it is handed (refreshed session cookies), so it
+# always gets the persistent file: a per-run copy would throw the refresh away.
 cookies=
-if [ -r "$XREAL_YT_STATE/cookies.txt" ]; then
+cookie_store=$XREAL_YT_STATE/cookies.txt
+if [ -r "$cookie_store" ]; then
     umask 077
-    cookies="$work/cookies.txt"
-    cp "$XREAL_YT_STATE/cookies.txt" "$cookies"
+    cookies=$cookie_store
+    cp -f "$cookie_store" "$work/cookies.backup" 2>/dev/null || true
 fi
 
 set --
@@ -131,6 +134,8 @@ while :; do
         continue
     fi
     if [ -n "${cookies:-}" ]; then
+        # Put the jar back: the rejected attempt may have rewritten it.
+        cp -f "$work/cookies.backup" "$cookie_store" 2>/dev/null || true
         cookies=
         printf '%s\n' 'The saved browser cookies were rejected, retrying without them.' >&2
         continue

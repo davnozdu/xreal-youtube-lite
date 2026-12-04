@@ -53,6 +53,8 @@ fn read_video_details(body: impl Read, id: &str) -> Result<VideoDetails, Box<dyn
 
 #[derive(Deserialize)]
 struct Inventory {
+    #[serde(default)]
+    title: Option<String>,
     formats: Vec<Format>,
     #[serde(default)]
     language: Option<String>,
@@ -212,10 +214,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let program = args.next().ok_or("Missing player path")?;
         let extra: Vec<String> = args.collect();
         let state = auth::state_dir()?;
-        return match player::watch(&video, &inventory, &program, &extra, &state)? {
+        let title = std::fs::read(&inventory)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Inventory>(&data).ok())
+            .and_then(|parsed| parsed.title)
+            .unwrap_or_default();
+        return match player::watch(&video, &inventory, &program, &extra, &state, &title)? {
             0 => Ok(()),
             code => std::process::exit(code),
         };
+    }
+    if id == "history" {
+        let state = auth::state_dir()?;
+        print!("{}", player::history(&state));
+        return Ok(());
     }
     if id == "urls" {
         let path = args.next().ok_or("Missing format inventory")?;
