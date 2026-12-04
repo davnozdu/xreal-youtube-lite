@@ -203,14 +203,40 @@ finish() {
 
 # A stale player holds the display pool (1080p then fails with "Cannot create the
 # display buffer pool"), so the new video replaces any running one, like Plex does.
-for stale in $(pidof xreal_miniplay); do
-    kill "$stale" 2>/dev/null || true
-done
+# Resolving a stream takes ten to twenty seconds, though, and a second play started in
+# that window has not launched anything yet: this early sweep finds nothing, both resolve,
+# and then two players share the display, which tears the picture. Sweep again at the
+# moment of hand-off.
+stop_player() {
+    for stale in $(pidof xreal_miniplay); do
+        kill "$stale" 2>/dev/null || true
+    done
+}
+
+# Pressing play again while the first press is still resolving used to give two pipelines
+# that both reached the hand-off and shared the display. Resolving takes 10-20 s, so a
+# second press in that window is normal behaviour, not a mistake: the newest press wins,
+# the older pipeline is dropped together with the player it may already own.
+drop_other_plays() {
+    me=$$
+    for dir in /proc/[0-9]*; do
+        pid=${dir#/proc/}
+        [ "$pid" = "$me" ] && continue
+        cmd=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null) || continue
+        case "$cmd" in
+            *xreal-yt*play*) kill "$pid" 2>/dev/null || true ;;
+        esac
+    done
+}
+drop_other_plays
+stop_player
 
 if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
-    # 1080p is the default; 720p is the retry when the display pool cannot hold a
-    # 1080p frame (the launcher or another app may still own it).
-    for height in "${XREAL_YT_MAX_HEIGHT:-1080}" 720; do
+    # Only the requested height: a silent drop to 720p used to hide a busy display pool
+    # behind a picture that looked worse and, worse, played at five frames per second.
+    # The pool is freed by killing stale players before the hand-off, so a 1080p failure
+    # is a real failure worth reporting rather than papering over.
+    for height in "${XREAL_YT_MAX_HEIGHT:-1080}"; do
         fmt=$(XREAL_YT_MAX_HEIGHT=$height "$metadata" select "$work/formats.json" "$limit" \
             "${XREAL_YT_FPS_MAX:-30}" 2>/dev/null) || continue
         media=
@@ -227,12 +253,13 @@ if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
         fi
         [ -n "$media" ] || continue
         handoff
+        stop_player
         status=0
         LD_PRELOAD=$preload XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
             "$metadata" watch "$video" "$work/formats.json" "$player" --pause-pilot --hwdecode \
             || status=$?
         [ "$status" = 4 ] || finish "$status"
-        printf '%s\n' "The ${height}p stream did not start." >&2
+        printf '%s\n' "The ${height}p stream did not start; lower XREAL_YT_MAX_HEIGHT to allow another height." >&2
     done
 fi
 
@@ -261,6 +288,7 @@ if [ ! -s "$work/track.mp4" ]; then
     exit 1
 fi
 handoff
+stop_player
 status=0
 LD_PRELOAD=$preload "$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
 finish "$status"
