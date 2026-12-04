@@ -121,7 +121,8 @@ if [ -r "$cookie_store" ]; then
 fi
 
 set --
-if [ "${XREAL_YT_SPONSORBLOCK:-0}" = 1 ]; then
+# Sponsors are skipped unless the portal explicitly turns it off.
+if [ "${XREAL_YT_SPONSORBLOCK:-1}" = 1 ]; then
     set -- --sponsorblock-mark sponsor --no-embed-chapters
 fi
 video_url="https://www.youtube.com/watch?v=$video"

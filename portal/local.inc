@@ -1,6 +1,7 @@
 /* Included by the existing XREAL client to reuse its button handling and OSD. */
 #define LOCAL_YT "/usrdata/opt/packages/youtube-local/xreal-yt"
-#define LOCAL_SPONSOR "/usrdata/opt/packages/youtube-local/state/sponsorblock"
+/* SponsorBlock is on unless this marker exists: skipping sponsors is the default. */
+#define LOCAL_SPONSOR_OFF "/usrdata/opt/packages/youtube-local/state/sponsorblock-off"
 
 static void local_frame(const char *title, const char *footer) {
     osd_box(&display, 0, 0, display.width, display.height, 12, 14, 19);
@@ -115,7 +116,7 @@ static void local_play(const char *id) {
         if (setpgid(0, 0) != 0) _exit(127);
         close(kfd);
         if (setenv("XREAL_YT_HANDOFF", dir, 1) != 0) _exit(127);
-        if (setenv("XREAL_YT_SPONSORBLOCK", access(LOCAL_SPONSOR, F_OK) == 0 ? "1" : "0", 1) != 0)
+        if (setenv("XREAL_YT_SPONSORBLOCK", access(LOCAL_SPONSOR_OFF, F_OK) == 0 ? "0" : "1", 1) != 0)
             _exit(127);
         execl(LOCAL_YT, LOCAL_YT, "play", id, (char *)NULL);
         _exit(127);
@@ -276,7 +277,7 @@ static void local_browser(void) {
     for (;;) {
         const char *labels[] = {"Play by URL or video ID", "Search YouTube", "History on the glasses",
             "Account history (other devices)", "Sign in with a browser code",
-            access(LOCAL_SPONSOR, F_OK) == 0 ? "SponsorBlock: on" : "SponsorBlock: off",
+            access(LOCAL_SPONSOR_OFF, F_OK) == 0 ? "SponsorBlock: off" : "SponsorBlock: on",
             "Refresh cookies from cookies.txt"};
         int selected = local_choose("YouTube Local", labels, 7);
         if (selected < 0) return;
@@ -297,10 +298,10 @@ static void local_browser(void) {
             if (status == 0) message_screen("Signed in", "This session is saved on the glasses.");
             else if (status < 0) message_screen("Sign-in unavailable", "Check the connection and local OAuth client configuration.");
         } else if (selected == 5) {
-            if (access(LOCAL_SPONSOR, F_OK) == 0) {
-                if (unlink(LOCAL_SPONSOR) != 0) message_screen("Could not save setting", "");
+            if (access(LOCAL_SPONSOR_OFF, F_OK) == 0) {
+                if (unlink(LOCAL_SPONSOR_OFF) != 0) message_screen("Could not save setting", "");
             } else {
-                int fd = open(LOCAL_SPONSOR, O_WRONLY | O_CREAT, 0600);
+                int fd = open(LOCAL_SPONSOR_OFF, O_WRONLY | O_CREAT, 0600);
                 if (fd >= 0) close(fd);
                 else message_screen("Could not save setting", "");
             }
