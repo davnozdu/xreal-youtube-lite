@@ -336,6 +336,159 @@ fn list_xml(items: &[(String, String, String, String, i64)]) -> String {
     xml
 }
 
+/// Playback URLs straight from InnerTube, no Python involved. Which client answers with
+/// usable URLs changes over time: the TV one now hands back adaptive formats that carry no
+/// URLs at all (server side streaming), while the Android and iOS ones still return plain
+/// media links. Try them in order and keep the first that yields H.264 plus AAC, so a cold
+/// resolve costs one round trip instead of seventeen seconds.
+struct PlayerClient {
+    name: &'static str,
+    version: &'static str,
+    id: &'static str,
+    agent: &'static str,
+    /// The app clients sign their requests with the public InnerTube key; without it the
+    /// player endpoint answers LOGIN_REQUIRED even for anonymous videos.
+    key: Option<&'static str>,
+}
+
+/// Public client key the Android app ships with; the player endpoint wants it.
+const ANDROID_KEY: &str = "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w";
+
+const PLAYER_CLIENTS: [PlayerClient; 3] = [
+    PlayerClient {
+        name: "ANDROID_VR",
+        version: "1.62.27",
+        id: "28",
+        agent: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        key: Some(ANDROID_KEY),
+    },
+    PlayerClient {
+        name: "IOS",
+        version: "19.45.4",
+        id: "5",
+        agent: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+        key: Some(ANDROID_KEY),
+    },
+    PlayerClient {
+        name: "TVHTML5",
+        version: TV_VERSION,
+        id: "7",
+        agent: TV_UA,
+        key: None,
+    },
+];
+
+fn player_for(
+    client: &PlayerClient,
+    agent: &ureq::Agent,
+    id: &str,
+    token: Option<&str>,
+    max_height: i32,
+) -> Option<(String, Option<String>)> {
+    let body = serde_json::json!({
+        "context": {"client": {
+            "clientName": client.name,
+            "clientVersion": client.version,
+            "hl": "en",
+            "gl": "US",
+            "androidSdkVersion": 32,
+            "osName": "Android",
+            "osVersion": "12"
+        }},
+        "videoId": id,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    let mut request = agent
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", client.agent)
+        .header("X-YouTube-Client-Name", client.id)
+        .header("X-YouTube-Client-Version", client.version)
+        .header("Origin", "https://www.youtube.com");
+    if let Some(key) = client.key {
+        request = request.header("X-Goog-Api-Key", key);
+    }
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = request.send(body.to_string()).ok()?;
+    let data: Value =
+        serde_json::from_reader(response.into_body().into_reader().take(8 * 1024 * 1024)).ok()?;
+    let status = data
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status != "OK" {
+        eprintln!("{} {id}: status {status}", client.name);
+        return None;
+    }
+    let empty: &[Value] = &[];
+    let adaptive = data
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(empty);
+    let mut video: Option<(i64, i64, String)> = None;
+    let mut audio: Option<(i64, String)> = None;
+    for format in adaptive {
+        let mime = format.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        /* Formats without a URL are the server side streaming ones; nothing to hand the player. */
+        let Some(url) = format.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let height = format.get("height").and_then(Value::as_i64).unwrap_or(0);
+        let bitrate = format.get("bitrate").and_then(Value::as_i64).unwrap_or(0);
+        if mime.starts_with("video/mp4") && mime.contains("avc1") && height <= max_height as i64 {
+            let better = match &video {
+                None => true,
+                Some((best_height, best_rate, _)) => {
+                    height > *best_height || (height == *best_height && bitrate > *best_rate)
+                }
+            };
+            if better {
+                video = Some((height, bitrate, url.to_string()));
+            }
+        } else if mime.starts_with("audio/mp4") && mime.contains("mp4a") {
+            let better = match &audio {
+                None => true,
+                Some((best_rate, _)) => bitrate > *best_rate,
+            };
+            if better {
+                audio = Some((bitrate, url.to_string()));
+            }
+        }
+    }
+    let (height, _, video_url) = video?;
+    let audio_url = audio.map(|(_, url)| url);
+    eprintln!(
+        "{} {id}: {}p {}{}",
+        client.name,
+        height,
+        if audio_url.is_some() { "with AAC" } else { "video only" },
+        ""
+    );
+    Some((video_url, audio_url))
+}
+
+fn innertube_player(
+    agent: &ureq::Agent,
+    id: &str,
+    token: Option<&str>,
+    max_height: i32,
+) -> Option<(String, Option<String>)> {
+    for client in PLAYER_CLIENTS.iter() {
+        let token = if client.name == "TVHTML5" { token } else { None };
+        if let Some(found) = player_for(client, agent, id, token, max_height) {
+            if found.1.is_some() {
+                return Some(found);
+            }
+            /* Video without sound is worse than a slower open, keep looking. */
+        }
+    }
+    None
+}
+
 fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> Option<(String, Option<String>)> {
     let ytdlp = std::env::var("XREAL_YT_DLP")
         .map(PathBuf::from)
@@ -418,9 +571,13 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
 }
 
 /// resolve() behind the cache; also keeps yt-dlp's complaint so a failure can be logged.
-fn resolve_cached(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32)
-    -> Option<(String, Option<String>)>
-{
+fn resolve_cached(
+    agent: &ureq::Agent,
+    state: &PathBuf,
+    id: &str,
+    max_height: i32,
+    token: Option<&str>,
+) -> Option<(String, Option<String>)> {
     {
         let mut guard = RESOLVED.lock().unwrap();
         let cache = guard.get_or_insert_with(|| (HashMap::new(), ));
@@ -432,17 +589,25 @@ fn resolve_cached(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i3
         cache.0.remove(id);
     }
     let started = std::time::Instant::now();
-    /* YouTube's bot check comes and goes: the same video fails once and then resolves.
-     * One silent retry turns that into a slightly slower open instead of a dead end. */
-    let mut resolved = None;
-    for _ in 0..2 {
-        resolved = resolve(agent, state, id, max_height);
-        if resolved.is_some() {
-            break;
+    /* Off by default: in 2026 every client that still returns direct URLs wants a PO token,
+     * which only yt-dlp can mint here, so the direct call just adds two failed round trips.
+     * Kept behind a switch for the day YouTube relaxes that. */
+    let direct = std::env::var("XREAL_YT_INNERTUBE").map(|v| v == "1").unwrap_or(false);
+    let mut source = "innertube";
+    let mut resolved = if direct { innertube_player(agent, id, token, max_height) } else { None };
+    if resolved.is_none() {
+        source = "yt-dlp";
+        /* YouTube's bot check comes and goes: the same video fails once and then resolves.
+         * One silent retry turns that into a slightly slower open instead of a dead end. */
+        for _ in 0..2 {
+            resolved = resolve(agent, state, id, max_height);
+            if resolved.is_some() {
+                break;
+            }
         }
     }
     eprintln!(
-        "resolve {id}: {} in {:.1} s",
+        "resolve {id} via {source}: {} in {:.1} s",
         if resolved.is_some() { "ok" } else { "failed" },
         started.elapsed().as_secs_f64()
     );
@@ -593,7 +758,9 @@ fn handle(
             let max_height: i32 = param("max")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(1080);
-            let Some((video, audio)) = resolve_cached(&agent, state, &id, max_height) else {
+            let token = auth::access_token(&agent).ok().flatten();
+            let token = token.as_ref().map(|access| access.token.as_str());
+            let Some((video, audio)) = resolve_cached(&agent, state, &id, max_height, token) else {
                 return empty(stream, 502);
             };
             let token = format!("{:x}", fnv(&id) ^ std::time::SystemTime::now()
