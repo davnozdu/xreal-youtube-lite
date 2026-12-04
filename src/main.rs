@@ -205,6 +205,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::io::copy(&mut source, file)?;
             Ok(())
         })?;
+        // A fresh jar must be tried again even if the previous one was rejected.
+        let _ = std::fs::remove_file(auth::state_dir()?.join("cookies.rejected"));
         println!("Browser cookies saved.");
         return Ok(());
     }

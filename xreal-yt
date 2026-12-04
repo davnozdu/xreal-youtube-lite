@@ -109,6 +109,11 @@ trap 'exit 129' HUP
 # always gets the persistent file: a per-run copy would throw the refresh away.
 cookies=
 cookie_store=$XREAL_YT_STATE/cookies.txt
+# A jar YouTube has already rejected is skipped until it is imported again:
+# retrying it on every play only costs a round trip and a warning.
+if [ -r "$XREAL_YT_STATE/cookies.rejected" ]; then
+    cookie_store=
+fi
 if [ -r "$cookie_store" ]; then
     umask 077
     cookies=$cookie_store
@@ -136,6 +141,8 @@ while :; do
     if [ -n "${cookies:-}" ]; then
         # Put the jar back: the rejected attempt may have rewritten it.
         cp -f "$work/cookies.backup" "$cookie_store" 2>/dev/null || true
+        chmod 600 "$cookie_store" 2>/dev/null || true
+        : > "$XREAL_YT_STATE/cookies.rejected" 2>/dev/null || true
         cookies=
         printf '%s\n' 'The saved browser cookies were rejected, retrying without them.' >&2
         continue
