@@ -8,11 +8,12 @@ set -u
 
 base=$(CDPATH= cd "$(dirname "$0")" && pwd)
 meta=$base/xreal-yt-meta
-conf=${XREAL_YT_CONF:-/usrdata/opt/var/youtube.conf}
+conf=${XREAL_YT_CONF:-/usrdata/opt/var/youtube-local.conf}
 port=${XREAL_YT_BRIDGE_PORT:-27200}
 log=/tmp/xreal-yt-bridge.log
 
 export XREAL_YT_STATE=${XREAL_YT_STATE:-$base/state}
+export XREAL_YT_CONF=$conf
 export XREAL_YT_PROXY=${XREAL_YT_PROXY:-}
 # The bridge resolves playlists with yt-dlp; that needs the same TLS-less world
 # the rest of the client lives in.

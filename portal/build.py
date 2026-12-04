@@ -98,6 +98,20 @@ def main():
         )
         ui.write_text(ui_text)
 
+        # The cloud entry and the local bridge must not fight over one config:
+        # the path comes from the environment when the launcher sets it.
+        plex_c = source / "src/plex.c"
+        plex_text = plex_c.read_text()
+        plex_text = replace_once(
+            plex_text,
+            '    FILE *f = fopen(YT_CONF, "r");',
+            '    const char *yt_conf = getenv("XREAL_YT_CONF");\n'
+            '    if (!yt_conf) yt_conf = YT_CONF;\n'
+            '    FILE *f = fopen(yt_conf, "r");',
+            "youtube config path",
+        )
+        plex_c.write_text(plex_text)
+
         path = source / "src/main.c"
         text = path.read_text()
         text = replace_once(
