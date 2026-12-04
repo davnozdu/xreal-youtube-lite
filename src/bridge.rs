@@ -91,68 +91,148 @@ fn text_of(node: &Value) -> String {
         .to_string()
 }
 
+/// First string value found under `key`, anywhere in the subtree.
+fn find_string<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
+    match node {
+        Value::Object(map) => {
+            if let Some(value) = map.get(key).and_then(Value::as_str) {
+                return Some(value);
+            }
+            for value in map.values() {
+                if let Some(found) = find_string(value, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(|item| find_string(item, key)),
+        _ => None,
+    }
+}
+
+fn parse_duration(text: &str) -> Option<i64> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let mut seconds = 0i64;
+    for part in parts {
+        seconds = seconds * 60 + part.parse::<i64>().ok()?;
+    }
+    Some(seconds * 1000)
+}
+
+/// A YouTube TV tile: `<header>` carries the thumbnail and the length,
+/// `<metadata>` the title and the owner line.
+fn tile_item(tile: &Value) -> Option<(String, String, String, String, i64)> {
+    if tile.to_string().contains("adBadgeViewModel") {
+        return None;
+    }
+    let thumb = tile
+        .pointer("/header/tileHeaderRenderer/thumbnail/thumbnails/0/url")
+        .and_then(Value::as_str)?
+        .to_string();
+    let id = find_string(tile, "videoId")
+        .filter(|id| id.len() == 11)
+        .map(str::to_string)
+        .or_else(|| {
+            thumb
+                .split("/vi/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .filter(|id| id.len() == 11)
+                .map(str::to_string)
+        })?;
+    /* Music tiles put the title in runs, video tiles in simpleText. */
+    let title = tile
+        .pointer("/metadata/tileMetadataRenderer/title")
+        .map(text_of)
+        .unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+    let channel = tile
+        .pointer("/metadata/tileMetadataRenderer/lines/0/lineRenderer/items/0/lineItemRenderer/text")
+        .map(text_of)
+        .unwrap_or_default();
+    let mut duration = 0;
+    if let Some(overlays) = tile
+        .pointer("/header/tileHeaderRenderer/thumbnailOverlays")
+        .and_then(Value::as_array)
+    {
+        for overlay in overlays {
+            if let Some(text) = overlay
+                .pointer("/thumbnailOverlayTimeStatusRenderer/text/simpleText")
+                .and_then(Value::as_str)
+            {
+                if let Some(ms) = parse_duration(text) {
+                    duration = ms;
+                    break;
+                }
+            }
+        }
+    }
+    Some((id, title, channel, thumb, duration))
+}
+
 /// Walks the response and collects every video card, whatever the renderer name.
 fn collect(node: &Value, out: &mut Vec<(String, String, String, String, i64)>) {
     if out.len() >= 60 {
         return;
     }
-    if let Some(fields) = node.as_object() {
-        for (key, value) in fields {
-            if key.ends_with("Renderer") && value.is_object() {
-                if let Some(id) = value
-                    .get("videoId")
-                    .or_else(|| value.get("contentId"))
-                    .and_then(Value::as_str)
-                {
-                    if id.len() == 11 {
-                        let title = value
-                            .get("title")
-                            .or_else(|| value.get("headline"))
-                            .map(text_of)
-                            .unwrap_or_default();
-                        let channel = value
-                            .get("longBylineText")
-                            .or_else(|| value.get("shortBylineText"))
-                            .or_else(|| value.get("ownerText"))
-                            .map(text_of)
-                            .unwrap_or_default();
-                        let length = value
-                            .get("lengthText")
-                            .or_else(|| value.get("durationText"))
-                            .or_else(|| value.get("length"))
-                            .map(text_of)
-                            .unwrap_or_default();
-                        let thumb = value
-                            .pointer("/thumbnail/thumbnails/0/url")
-                            .or_else(|| value.pointer("/thumbnail/0/url"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let mut duration_ms = 0;
-                        let parts: Vec<&str> = length.split(':').collect();
-                        let mut seconds = 0i64;
-                        let mut valid = !parts.is_empty();
-                        for part in &parts {
-                            match part.trim().parse::<i64>() {
-                                Ok(value) => seconds = seconds * 60 + value,
-                                Err(_) => valid = false,
-                            }
-                        }
-                        if valid {
-                            duration_ms = seconds * 1000;
-                        }
-                        if !title.is_empty() {
-                            out.push((id.to_string(), title, channel, thumb, duration_ms));
-                        }
+    match node {
+        Value::Object(map) => {
+            if let Some(tile) = map.get("tileRenderer") {
+                if let Some(item) = tile_item(tile) {
+                    if !out.iter().any(|seen| seen.0 == item.0) {
+                        out.push(item);
                     }
                 }
             }
-            collect(value, out);
+            for (key, value) in map {
+                if key == "tileRenderer" {
+                    continue;
+                }
+                if key.ends_with("Renderer") && value.is_object() {
+                    if let Some(id) = find_string(value, "videoId").filter(|id| id.len() == 11) {
+                        if !out.iter().any(|item| item.0 == id) {
+                            let title = value
+                                .get("title")
+                                .or_else(|| value.get("headline"))
+                                .map(text_of)
+                                .unwrap_or_default();
+                            let channel = value
+                                .get("longBylineText")
+                                .or_else(|| value.get("shortBylineText"))
+                                .or_else(|| value.get("ownerText"))
+                                .map(text_of)
+                                .unwrap_or_default();
+                            let thumb = value
+                                .pointer("/thumbnail/thumbnails/0/url")
+                                .or_else(|| value.pointer("/thumbnail/0/url"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let duration = value
+                                .get("lengthText")
+                                .map(text_of)
+                                .and_then(|text| parse_duration(&text))
+                                .unwrap_or(0);
+                            if !title.is_empty() {
+                                out.push((id.to_string(), title, channel, thumb, duration));
+                            }
+                        }
+                    }
+                }
+                collect(value, out);
+            }
         }
-    } else if let Some(items) = node.as_array() {
-        for item in items {
-            collect(item, out);
+        Value::Array(items) => {
+            for item in items {
+                collect(item, out);
+            }
         }
+        _ => {}
     }
 }
 
@@ -223,10 +303,18 @@ fn web_search(agent: &ureq::Agent, query: &str) -> Result<Value, String> {
 fn list_xml(items: &[(String, String, String, String, i64)]) -> String {
     let mut xml = String::from("<MediaContainer>");
     for (id, title, channel, thumb, duration) in items {
+        /* hq720 previews are ~200 KB each and the grid shows them at 400x225,
+           so ask YouTube for the 480x360 variant: same look, a tenth of the data
+           and a tenth of the JPEG decoding on the A53. */
+        let small = if thumb.contains("/vi/") && id.len() == 11 {
+            format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+        } else {
+            thumb.clone()
+        };
         let thumb_attr = if thumb.is_empty() {
             String::new()
         } else {
-            format!("/thumb?u={}", thumb.replace('%', "%25").replace(' ', "%20"))
+            format!("/thumb?u={}", small.replace('%', "%25").replace(' ', "%20"))
         };
         xml.push_str(&format!(
             "<Video type=\"episode\" key=\"{id}\" ratingKey=\"{id}\" title=\"{}\" grandparentTitle=\"{}\" summary=\"{}\" thumb=\"{}\" duration=\"{}\"/>",
@@ -289,7 +377,12 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
     video.map(|url| (url, audio))
 }
 
-fn handle(mut stream: TcpStream, state: &PathBuf, streams: &Streams) -> std::io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    state: &PathBuf,
+    streams: &Streams,
+    pending: &Mutex<Option<auth::DeviceLogin>>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
@@ -297,6 +390,7 @@ fn handle(mut stream: TcpStream, state: &PathBuf, streams: &Streams) -> std::io:
         return Ok(());
     }
     let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    eprintln!("{path}");
     let mut range = None;
     let mut user_agent = String::new();
     loop {
@@ -373,6 +467,49 @@ fn handle(mut stream: TcpStream, state: &PathBuf, streams: &Streams) -> std::io:
             let _ = response.into_body().into_reader().read_to_end(&mut data);
             return respond(stream, 200, "image/jpeg", &data);
         }
+        "/status" => {
+            let signed = auth::access_token(&agent).ok().flatten().is_some();
+            format!("<MediaContainer><Status signedIn=\"{}\"/></MediaContainer>", if signed { 1 } else { 0 })
+                .into_bytes()
+        }
+        "/signin/start" => match auth::device_start(&agent) {
+            Ok(login) => {
+                let code = login.user_code.clone();
+                let url = login.verification_url.clone();
+                eprintln!("signin: {code} at {url}");
+                *pending.lock().unwrap() = Some(login);
+                format!(
+                    "<MediaContainer><Signin code=\"{}\" url=\"{}\"/></MediaContainer>",
+                    escape(&code),
+                    escape(&url)
+                )
+                .into_bytes()
+            }
+            Err(error) => format!(
+                "<MediaContainer><Signin code=\"\" error=\"{}\"/></MediaContainer>",
+                escape(&error.to_string())
+            )
+            .into_bytes(),
+        },
+        "/signin/poll" => {
+            let state = {
+                let login = pending.lock().unwrap();
+                match login.as_ref() {
+                    Some(login) => match auth::device_poll(&agent, login) {
+                        Ok(state) => state.to_string(),
+                        Err(error) => {
+                            eprintln!("signin poll: {error}");
+                            "none".to_string()
+                        }
+                    },
+                    None => "none".to_string(),
+                }
+            };
+            if state == "done" || state == "expired" {
+                *pending.lock().unwrap() = None;
+            }
+            format!("<MediaContainer><Signin state=\"{state}\"/></MediaContainer>").into_bytes()
+        }
         "/play" => return empty(stream, 404),
         route if route.starts_with("/play/") => {
             let id = route.trim_start_matches("/play/").to_string();
@@ -406,7 +543,19 @@ fn handle(mut stream: TcpStream, state: &PathBuf, streams: &Streams) -> std::io:
                 "/home" => browse(&agent, "FEwhat_to_watch", token),
                 "/subs" => browse(&agent, "FEsubscriptions", token),
                 "/history" => browse(&agent, "FEhistory", token),
-                "/music" => browse(&agent, "FEmusic_home", token),
+                /* TVHTML5 has no FEmusic_home (400); the liked music shelf is the
+                   closest thing to a music home, with the library as a fallback. */
+                "/music" => match browse(&agent, "FEmusic_liked_videos", token) {
+                    Ok(data) => {
+                        let mut items = Vec::new();
+                        collect(&data, &mut items);
+                        if !items.is_empty() {
+                            return respond(stream, 200, "text/xml; charset=utf-8", list_xml(&items).as_bytes());
+                        }
+                        browse(&agent, "FEmusic_library_landing", token)
+                    }
+                    Err(_) => browse(&agent, "FEmusic_library_landing", token),
+                },
                 "/trending" => browse(&agent, "FEtrending", token),
                 "/search" => match token {
                     Some(_) => search(&agent, &param("q").unwrap_or_default(), token),
@@ -522,18 +671,25 @@ fn proxy_body(
 
 /// Serves the endpoints the Plex-derived YouTube browser expects.
 pub fn serve(state: PathBuf, port: u16) -> std::io::Result<()> {
-    /* The device has no loopback address (bind 127.0.0.1 gives EADDRNOTAVAIL),
-       so listen on every interface and advertise the address we really have. */
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
-    println!("URL=http://{}:{port}", crate::local_ip());
+    /* Loopback is preferred: youtube-ui.sh brings it up first, and the device
+       cannot reach its own external address. Without it, fall back to every
+       interface and advertise whatever address the routing table hands out. */
+    let (listener, host) = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => (listener, "127.0.0.1".to_string()),
+        Err(_) => (TcpListener::bind(("0.0.0.0", port))?, crate::local_ip()),
+    };
+    println!("URL=http://{host}:{port}");
     let streams: Streams = Mutex::new(HashMap::new());
     let streams = std::sync::Arc::new(streams);
+    let pending: std::sync::Arc<Mutex<Option<auth::DeviceLogin>>> =
+        std::sync::Arc::new(Mutex::new(None));
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
         let state = state.clone();
         let streams = streams.clone();
+        let pending = pending.clone();
         thread::spawn(move || {
-            let _ = handle(stream, &state, &streams);
+            let _ = handle(stream, &state, &streams, &pending);
         });
     }
     Ok(())

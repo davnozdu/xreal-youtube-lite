@@ -86,6 +86,18 @@ def main():
         subprocess.run(["tar", "-xf", str(archive), "-C", str(source)], check=True)
         shutil.copyfile(ROOT / "local.inc", source / "src/local.inc")
 
+        # Google hands the TV device flow its activation page at google.com/device:
+        # youtube.com/activate rejects codes issued by the Cobalt client.
+        ui = source / "src/ui.c"
+        ui_text = ui.read_text()
+        ui_text = replace_once(
+            ui_text,
+            'ui_login_site = "youtube.com/activate";',
+            'ui_login_site = "google.com/device";',
+            "login site hint",
+        )
+        ui.write_text(ui_text)
+
         path = source / "src/main.c"
         text = path.read_text()
         text = replace_once(

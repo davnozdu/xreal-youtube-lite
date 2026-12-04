@@ -244,6 +244,102 @@ pub fn login(agent: &ureq::Agent, portal: bool) -> Result<(), Box<dyn Error>> {
     Err("The browser code expired. Run login again.".into())
 }
 
+/// A device code handed to the on-glasses browser: it shows the code, then asks
+/// `/signin/poll` every few seconds.
+pub struct DeviceLogin {
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_at: u64,
+    device_code: String,
+    client_id: String,
+    client_secret: String,
+    provider: Provider,
+}
+
+fn client_config() -> Result<Client, Box<dyn Error>> {
+    Ok(match File::open(state_dir()?.join("client.json")) {
+        Ok(file) => serde_json::from_reader(BufReader::new(file))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Client {
+            client_id: std::env::var("XREAL_YT_CLIENT_ID")
+                .map_err(|_| "Add a local OAuth client configuration")?,
+            client_secret: std::env::var("XREAL_YT_CLIENT_SECRET")
+                .map_err(|_| "Add a local OAuth client configuration")?,
+            provider: Provider::Google,
+        },
+        Err(error) => return Err(error.into()),
+    })
+}
+
+pub fn device_start(agent: &ureq::Agent) -> Result<DeviceLogin, Box<dyn Error>> {
+    let Client { client_id, client_secret, provider } = client_config()?;
+    let mut device = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut device)?;
+    let device_id: String = device.iter().map(|b| format!("{b:02x}")).collect();
+    let mut values = vec![("client_id", client_id.as_str())];
+    let url = match provider {
+        Provider::Google => {
+            values.push(("scope", "https://www.googleapis.com/auth/youtube.readonly"));
+            "https://oauth2.googleapis.com/device/code"
+        }
+        Provider::YoutubeTv => {
+            values.extend([
+                ("scope", "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content"),
+                ("device_id", device_id.as_str()),
+                ("device_model", "ytlr::"),
+            ]);
+            "https://www.youtube.com/o/oauth2/device/code"
+        }
+    };
+    let json = post(agent, url, &values, provider)?;
+    if let Some(error) = json.get("error").and_then(|value| value.as_str()) {
+        return Err(format!("OAuth device code: {error}").into());
+    }
+    let code: DeviceCode = serde_json::from_value(json)?;
+    Ok(DeviceLogin {
+        user_code: code.user_code,
+        verification_url: code.verification_url,
+        expires_at: now()?.saturating_add(code.expires_in),
+        device_code: code.device_code,
+        client_id,
+        client_secret,
+        provider,
+    })
+}
+
+/// One poll of the token endpoint: "pending", "done" or "expired".
+pub fn device_poll(agent: &ureq::Agent, login: &DeviceLogin) -> Result<&'static str, Box<dyn Error>> {
+    if now()? > login.expires_at {
+        return Ok("expired");
+    }
+    let (token_url, code_field, grant) = match login.provider {
+        Provider::Google => (TOKEN_URL, "device_code", "urn:ietf:params:oauth:grant-type:device_code"),
+        Provider::YoutubeTv => (TV_TOKEN_URL, "code", "http://oauth.net/grant_type/device/1.0"),
+    };
+    let json = post(agent, token_url, &[
+        ("client_id", &login.client_id),
+        ("client_secret", &login.client_secret),
+        (code_field, &login.device_code),
+        ("grant_type", grant),
+    ], login.provider)?;
+    match json.get("error").and_then(|value| value.as_str()) {
+        Some("authorization_pending") | Some("slow_down") => Ok("pending"),
+        Some(_) => Ok("expired"),
+        None => {
+            let token: Token = serde_json::from_value(json)?;
+            let session = Session {
+                client_id: login.client_id.clone(),
+                client_secret: login.client_secret.clone(),
+                refresh_token: token.refresh_token.ok_or("OAuth server did not issue a refresh token")?,
+                access_token: token.access_token,
+                expires_at: now()?.saturating_add(token.expires_in),
+                provider: login.provider,
+            };
+            save_session(&state_dir()?.join("oauth.json"), &session)?;
+            Ok("done")
+        }
+    }
+}
+
 pub struct Access {
     pub token: String,
     pub provider: Provider,
