@@ -192,15 +192,6 @@ fn select_tracks(
                         .total_cmp(&b.fps.unwrap_or_default())
                 })
                 .then_with(|| original_audio(a).cmp(&original_audio(b)))
-                /* Same height and same frame rate: take the cheapest rendition. The panel
-                 * cannot show the difference between 1.5 and 3 Mbit/s of 1080p, but the
-                 * proxy fetch pays for it - googlevideo delivers close to real time over a
-                 * tethered link, and the heavy variant left the opening half minute starved
-                 * (decode 37 ms a frame, because that timer covers waiting for the packet). */
-                .then_with(|| {
-                    let rate = |format: &Format| format.tbr.unwrap_or(f64::INFINITY);
-                    rate(b).total_cmp(&rate(a))
-                })
         })
         .ok_or("No compatible H.264 video and original AAC track within the cache limit")?;
     let separate = audio.filter(|_| video.acodec.as_deref() == Some("none"));
