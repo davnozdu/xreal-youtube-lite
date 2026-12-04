@@ -237,10 +237,7 @@ if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
     # The pool is freed by killing stale players before the hand-off, so a 1080p failure
     # is a real failure worth reporting rather than papering over.
     for height in "${XREAL_YT_MAX_HEIGHT:-1080}"; do
-        # Streaming does not download: the size cap that protects the local-copy path has
-        # no business here. It used to cut a ninety-minute 1080p video down to 480p because
-        # the whole file would not fit in the cache, which looked exactly like a bad start.
-        fmt=$(XREAL_YT_MAX_HEIGHT=$height "$metadata" select "$work/formats.json" 17179869184 \
+        fmt=$(XREAL_YT_MAX_HEIGHT=$height "$metadata" select "$work/formats.json" "$limit" \
             "${XREAL_YT_FPS_MAX:-30}" 2>/dev/null) || continue
         media=
         audio=
