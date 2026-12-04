@@ -1,9 +1,6 @@
 use serde::Deserialize;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitStatus};
+use std::io::{self, BufReader};
 
 #[derive(Deserialize)]
 struct Chapters {
@@ -20,9 +17,10 @@ struct Chapter {
     end_time: f64,
 }
 
-pub fn play(inventory: &str, program: &str, args: Vec<String>) -> io::Result<ExitStatus> {
+/// Sponsor segments that the player should seek over, in milliseconds.
+pub fn ranges(inventory: &str) -> io::Result<Vec<(i64, i64)>> {
     let chapters: Chapters = serde_json::from_reader(BufReader::new(File::open(inventory)?))?;
-    let ranges: Vec<_> = chapters
+    Ok(chapters
         .sponsorblock_chapters
         .into_iter()
         .filter(|chapter| {
@@ -38,63 +36,11 @@ pub fn play(inventory: &str, program: &str, args: Vec<String>) -> io::Result<Exi
                 (chapter.end_time * 1000.0).ceil() as i64,
             )
         })
-        .collect();
-    let mut player = Command::new(program);
-    if ranges.is_empty() {
-        return Err(player.args(args).exec());
-    }
-
-    let (control, mut commands) = io::pipe()?;
-    let (mut statuses, status) = io::pipe()?;
-    let control_fd = control.as_raw_fd();
-    let status_fd = status.as_raw_fd();
-    player
-        .arg("--control-fd")
-        .arg(control_fd.to_string())
-        .arg("--status-fd")
-        .arg(status_fd.to_string())
-        .args(args);
-    // The launcher gives the player a nonblocking control pipe and these
-    // descriptors must survive exec in the child only.
-    unsafe {
-        player.pre_exec(move || {
-            if libc::fcntl(control_fd, libc::F_SETFL, libc::O_NONBLOCK) < 0
-                || libc::fcntl(control_fd, libc::F_SETFD, 0) < 0
-                || libc::fcntl(status_fd, libc::F_SETFD, 0) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = player.spawn()?;
-    drop(control);
-    drop(status);
-    let mut report = [0; 40];
-    let mut last_skip = None;
-    while statuses.read_exact(&mut report).is_ok() {
-        if let Some(target) = skip_target(&report, &ranges) {
-            if last_skip != Some(target) {
-                let mut seek = [0; 16];
-                seek[..8].copy_from_slice(&target.to_le_bytes());
-                seek[8..12].copy_from_slice(&3_i32.to_le_bytes());
-                if commands.write_all(&seek).is_err() {
-                    break;
-                }
-                eprintln!("SponsorBlock: seek to {target} ms");
-                last_skip = Some(target);
-            }
-        } else {
-            last_skip = None;
-        }
-    }
-    drop(commands);
-    drop(statuses);
-    child.wait()
+        .collect())
 }
 
-fn skip_target(report: &[u8; 40], ranges: &[(i64, i64)]) -> Option<i64> {
+/// Where to seek when the playhead enters a segment, from a status report.
+pub fn skip_target(report: &[u8; 40], ranges: &[(i64, i64)]) -> Option<i64> {
     let position = i64::from_le_bytes(report[0..8].try_into().unwrap());
     let duration = i64::from_le_bytes(report[8..16].try_into().unwrap());
     let phase = i32::from_le_bytes(report[16..20].try_into().unwrap());

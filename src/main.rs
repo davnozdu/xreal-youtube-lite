@@ -1,4 +1,6 @@
 mod auth;
+mod player;
+mod proxy;
 mod sponsor;
 
 use serde::Deserialize;
@@ -201,11 +203,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("Browser cookies saved.");
         return Ok(());
     }
-    if id == "play-with-sponsorblock" {
+    if id == "watch" {
+        let video = args.next().ok_or("Missing video ID")?;
         let inventory = args.next().ok_or("Missing format inventory")?;
         let program = args.next().ok_or("Missing player path")?;
-        let status = sponsor::play(&inventory, &program, args.collect())?;
-        std::process::exit(status.code().unwrap_or(1));
+        let extra: Vec<String> = args.collect();
+        let state = auth::state_dir()?;
+        return match player::watch(&video, &inventory, &program, &extra, &state)? {
+            0 => Ok(()),
+            code => std::process::exit(code),
+        };
+    }
+    if id == "serve" {
+        let video = args.next().ok_or("Missing upstream URL")?;
+        let audio = args.next();
+        let proxy = proxy::start(&video, audio.as_deref())?;
+        println!("{}", proxy.video);
+        if let Some(audio) = &proxy.audio {
+            println!("{audio}");
+        }
+        // The accepting thread is detached: keep the process alive for the player.
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
     }
     if id == "select" {
         let path = args.next().ok_or("Missing format inventory")?;
