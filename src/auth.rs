@@ -407,6 +407,47 @@ fn collect_videos<'a>(node: &'a serde_json::Value, results: &mut Vec<(&'a str, &
     }
 }
 
+/// The account's watch history, straight from the signed-in TV client, so the
+/// glasses can show what was watched elsewhere without any cookie jar.
+pub fn account_history(agent: &ureq::Agent, access: &Access) -> Result<(), Box<dyn Error>> {
+    let mut results: Vec<(String, String)> = Vec::new();
+    if access.provider == Provider::YoutubeTv {
+        let data = tv_request(agent, access, "browse", serde_json::json!({"browseId":"FEhistory"}))?;
+        let mut found = Vec::new();
+        collect_videos(&data, &mut found);
+        results.extend(
+            found
+                .into_iter()
+                .map(|(id, title)| (id.to_string(), title.to_string())),
+        );
+    } else {
+        let response = agent
+            .get("https://www.googleapis.com/youtube/v3/playlistItems")
+            .header("Authorization", format!("Bearer {}", access.token))
+            .query("part", "snippet")
+            .query("playlistId", "HL")
+            .query("maxResults", "8")
+            .query("fields", "items(snippet(title),snippet/resourceId(videoId))")
+            .call()?;
+        let data: serde_json::Value =
+            serde_json::from_reader(response.into_body().into_reader().take(128 * 1024))?;
+        if let Some(items) = data["items"].as_array() {
+            results.extend(items.iter().filter_map(|item| {
+                Some((
+                    item.pointer("/snippet/resourceId/videoId")?.as_str()?.to_string(),
+                    item.pointer("/snippet/title")?.as_str()?.to_string(),
+                ))
+            }));
+        }
+    }
+    for (id, title) in results {
+        if id.len() == 11 {
+            println!("{id}\t{}", title.replace(['\n', '\r', '\t'], " "));
+        }
+    }
+    Ok(())
+}
+
 pub fn search(agent: &ureq::Agent, query: &str, access: &Access) -> Result<(), Box<dyn Error>> {
     let mut results = Vec::new();
     let data = if access.provider == Provider::YoutubeTv {

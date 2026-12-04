@@ -247,13 +247,38 @@ static void local_import_cookies(void) {
     else if (status < 0) message_screen("No cookies.txt", "Copy cookies.txt to the glasses storage (top folder).");
 }
 
+static void local_account_history(void) {
+    char text[6144] = "";
+    ui_draw_message(&display, "Loading account history...", "");
+    osd_present(&display);
+    int status = local_read("account-history", NULL, text, sizeof text);
+    if (status != 0) {
+        if (status < 0) message_screen("Sign in required", "Use \"Sign in with a browser code\" once: the session then renews itself.");
+        return;
+    }
+    if (!*text) { message_screen("Nothing in the account history", "Videos watched on other devices appear here."); return; }
+    const char *labels[8], *ids[8];
+    int count = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(text, "\n", &save); line && count < 8; line = strtok_r(NULL, "\n", &save)) {
+        char *title = strchr(line, '\t');
+        if (!title) continue;
+        *title++ = 0;
+        ids[count] = line;
+        labels[count++] = title;
+    }
+    if (!count) { message_screen("Nothing in the account history", "Videos watched on other devices appear here."); return; }
+    int selected = local_choose("Account history", labels, count);
+    if (selected >= 0) local_play(ids[selected]);
+}
+
 static void local_browser(void) {
     for (;;) {
-        const char *labels[] = {"Play by URL or video ID", "Search YouTube", "History",
-            "Sign in with a browser code",
+        const char *labels[] = {"Play by URL or video ID", "Search YouTube", "History on the glasses",
+            "Account history (other devices)", "Sign in with a browser code",
             access(LOCAL_SPONSOR, F_OK) == 0 ? "SponsorBlock: on" : "SponsorBlock: off",
             "Refresh cookies from cookies.txt"};
-        int selected = local_choose("YouTube Local", labels, 6);
+        int selected = local_choose("YouTube Local", labels, 7);
         if (selected < 0) return;
         if (selected == 0) {
             char id[200] = "";
@@ -263,13 +288,15 @@ static void local_browser(void) {
         } else if (selected == 2) {
             local_history();
         } else if (selected == 3) {
+            local_account_history();
+        } else if (selected == 4) {
             char reply[512] = "";
             ui_draw_message(&display, "Connecting to YouTube...", "");
             osd_present(&display);
             int status = local_read("login-portal", NULL, reply, sizeof reply);
             if (status == 0) message_screen("Signed in", "This session is saved on the glasses.");
             else if (status < 0) message_screen("Sign-in unavailable", "Check the connection and local OAuth client configuration.");
-        } else if (selected == 4) {
+        } else if (selected == 5) {
             if (access(LOCAL_SPONSOR, F_OK) == 0) {
                 if (unlink(LOCAL_SPONSOR) != 0) message_screen("Could not save setting", "");
             } else {

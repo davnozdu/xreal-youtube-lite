@@ -2,7 +2,7 @@
 set -eu
 
 case "${1:-}:$#" in
-    login:1|login-portal:1|history:1|search:2|import-cookies:2|describe:2|play:2) ;;
+    login:1|login-portal:1|history:1|account-history:1|search:2|import-cookies:2|describe:2|play:2) ;;
     *)
         printf '%s\n' 'Usage: xreal-yt login | history | import-cookies FILE | search QUERY | describe|play VIDEO_URL_OR_ID' >&2
         exit 2 ;;
@@ -16,7 +16,7 @@ if [ ! -x "$metadata" ]; then
 fi
 export XREAL_YT_STATE=${XREAL_YT_STATE:-"$base/state"}
 case "$1" in
-    login|login-portal|history|import-cookies) exec "$metadata" "$@" ;;
+    login|login-portal|history|account-history|import-cookies) exec "$metadata" "$@" ;;
 esac
 
 # Search has no account dependency: without a signed-in session the account API

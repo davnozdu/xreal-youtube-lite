@@ -226,6 +226,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             code => std::process::exit(code),
         };
     }
+    if id == "account-history" {
+        let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+        let access = auth::access_token(&agent)?.ok_or("Sign in on YouTube Local first")?;
+        return auth::account_history(&agent, &access);
+    }
     if id == "history" {
         let state = auth::state_dir()?;
         print!("{}", player::history(&state));
