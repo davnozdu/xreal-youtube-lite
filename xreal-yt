@@ -255,7 +255,8 @@ if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
         handoff
         stop_player
         status=0
-        LD_PRELOAD=$preload XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
+        LD_PRELOAD=$preload XREAL_VO_SCALE=${XREAL_VO_SCALE:-1} \
+            XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
             "$metadata" watch "$video" "$work/formats.json" "$player" --pause-pilot --hwdecode \
             || status=$?
         [ "$status" = 4 ] || finish "$status"
@@ -290,5 +291,5 @@ fi
 handoff
 stop_player
 status=0
-LD_PRELOAD=$preload "$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
+LD_PRELOAD=$preload XREAL_VO_SCALE=${XREAL_VO_SCALE:-1} "$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
 finish "$status"

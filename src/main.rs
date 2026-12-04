@@ -288,7 +288,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if id == "serve" {
         let video = args.next().ok_or("Missing upstream URL")?;
         let audio = args.next();
-        let proxy = proxy::start(&video, audio.as_deref())?;
+        let proxy = proxy::start(&video, audio.as_deref(), false)?;
         println!("{}", proxy.video);
         if let Some(audio) = &proxy.audio {
             println!("{audio}");

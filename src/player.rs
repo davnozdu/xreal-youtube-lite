@@ -72,9 +72,8 @@ pub fn watch(
         .map(|saved| saved.position_ms)
         .filter(|&ms| ms > RESUME_AFTER_MS);
 
-    // Streaming: the signed HTTPS URLs are proxied through 127.0.0.1 because the
-    // player's libavformat has no TLS. Without the variables the player gets the
-    // local file path from the caller.
+    // The local proxy terminates HTTPS for the player's libavformat. Without
+    // the URL variables the player gets the local file path from the caller.
     let mut owned = args.to_vec();
     let upstream_video = std::env::var("XREAL_YT_VIDEO_URL")
         .ok()
@@ -82,14 +81,18 @@ pub fn watch(
     let upstream_audio = std::env::var("XREAL_YT_AUDIO_URL")
         .ok()
         .filter(|url| !url.is_empty());
-    if let Some(url) = &upstream_video {
-        let proxy = proxy::start(url, upstream_audio.as_deref())?;
+    let proxy = if let Some(url) = &upstream_video {
+        let prebuffer = std::env::var("XREAL_YT_PREBUFFER").as_deref() != Ok("0");
+        let proxy = proxy::start(url, upstream_audio.as_deref(), prebuffer)?;
         if let Some(audio) = &proxy.audio {
             owned.push("--audio-url".into());
             owned.push(audio.clone());
         }
         owned.push(proxy.video.clone());
-    }
+        Some(proxy)
+    } else {
+        None
+    };
 
     let (control, mut commands) = io::pipe()?;
     let (mut statuses, status) = io::pipe()?;
@@ -135,7 +138,12 @@ pub fn watch(
         duration = i64::from_le_bytes(report[8..16].try_into().unwrap());
         let phase = i32::from_le_bytes(report[16..20].try_into().unwrap());
         let seekable = i32::from_le_bytes(report[32..36].try_into().unwrap());
-        played |= phase == 1;
+        if !played && phase == 1 {
+            played = true;
+            if let Some(proxy) = &proxy {
+                proxy.playback_started();
+            }
+        }
         if let Some(target) = sponsor::skip_target(&report, &ranges) {
             if last_skip != Some(target) && seekable == 1 {
                 let mut seek = [0; 16];
