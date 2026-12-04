@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 
@@ -21,6 +21,13 @@ const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.103494
 const TV_VERSION: &str = "7.20251120.13.00";
 
 type Streams = Mutex<HashMap<String, (String, Option<String>)>>;
+
+/// Resolved playback URLs, keyed by video id. yt-dlp needs about ten seconds per video
+/// (process start, several API round trips, nsig), and every seek or replay used to pay
+/// it again. YouTube's URLs stay valid for hours, so half an hour of caching is safe.
+static RESOLVED: Mutex<Option<(HashMap<String, (String, Option<String>, std::time::Instant)>, )>> =
+    Mutex::new(None);
+const RESOLVE_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
 
 fn agent() -> ureq::Agent {
     let mut config = ureq::Agent::config_builder().http_status_as_error(false);
@@ -343,6 +350,9 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
         .arg(format)
         .arg("--dump-single-json")
         .arg("--no-progress")
+        /* Without a network these two turn a five-minute stall into a quick failure. */
+        .arg("--socket-timeout").arg("10")
+        .arg("--retries").arg("2")
         .arg(format!("https://www.youtube.com/watch?v={id}"));
     if state.join("cookies.txt").exists() {
         command.arg("--cookies").arg(state.join("cookies.txt"));
@@ -352,11 +362,41 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
             command.arg("--proxy").arg(proxy);
         }
     }
-    let output = command.output().ok()?;
-    if !output.status.success() {
+    /* yt-dlp is a Python bundle: on a dead network it retried for nearly three minutes
+     * before giving up, and the player sat on a blank screen the whole time. Hard stop. */
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut out_pipe = child.stdout.take()?;
+    let mut err_pipe = child.stderr.take()?;
+    let out_thread = thread::spawn(move || { let mut b = Vec::new(); let _ = out_pipe.read_to_end(&mut b); b });
+    let err_thread = thread::spawn(move || { let mut b = Vec::new(); let _ = err_pipe.read_to_end(&mut b); b });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break Some(status),
+            None => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let Some(status) = status else {
+        eprintln!("yt-dlp timed out after 25 s for {id}");
+        return None;
+    };
+    if !status.success() {
+        /* yt-dlp says why: a missing format, a members-only video, a changed client. */
+        let why = String::from_utf8_lossy(&stderr);
+        let tail: Vec<&str> = why.lines().rev().take(3).collect();
+        eprintln!("yt-dlp failed for {id}: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" | "));
         return None;
     }
-    let data: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let data: Value = serde_json::from_slice(&stdout).ok()?;
     let mut video = None;
     let mut audio = None;
     if let Some(parts) = data.get("requested_formats").and_then(Value::as_array) {
@@ -375,6 +415,43 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
     }
     let _ = agent;
     video.map(|url| (url, audio))
+}
+
+/// resolve() behind the cache; also keeps yt-dlp's complaint so a failure can be logged.
+fn resolve_cached(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32)
+    -> Option<(String, Option<String>)>
+{
+    {
+        let mut guard = RESOLVED.lock().unwrap();
+        let cache = guard.get_or_insert_with(|| (HashMap::new(), ));
+        if let Some((video, audio, at)) = cache.0.get(id) {
+            if at.elapsed() < RESOLVE_TTL {
+                return Some((video.clone(), audio.clone()));
+            }
+        }
+        cache.0.remove(id);
+    }
+    let started = std::time::Instant::now();
+    /* YouTube's bot check comes and goes: the same video fails once and then resolves.
+     * One silent retry turns that into a slightly slower open instead of a dead end. */
+    let mut resolved = None;
+    for _ in 0..2 {
+        resolved = resolve(agent, state, id, max_height);
+        if resolved.is_some() {
+            break;
+        }
+    }
+    eprintln!(
+        "resolve {id}: {} in {:.1} s",
+        if resolved.is_some() { "ok" } else { "failed" },
+        started.elapsed().as_secs_f64()
+    );
+    if let Some((video, audio)) = resolved.clone() {
+        let mut guard = RESOLVED.lock().unwrap();
+        let cache = guard.get_or_insert_with(|| (HashMap::new(), ));
+        cache.0.insert(id.to_string(), (video, audio, std::time::Instant::now()));
+    }
+    resolved
 }
 
 fn handle(
@@ -516,7 +593,7 @@ fn handle(
             let max_height: i32 = param("max")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(1080);
-            let Some((video, audio)) = resolve(&agent, state, &id, max_height) else {
+            let Some((video, audio)) = resolve_cached(&agent, state, &id, max_height) else {
                 return empty(stream, 502);
             };
             let token = format!("{:x}", fnv(&id) ^ std::time::SystemTime::now()
