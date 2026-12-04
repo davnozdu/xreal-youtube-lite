@@ -8,6 +8,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 const PAGE_LIMIT: u64 = 2 * 1024 * 1024;
+/// The glasses decode 1080p H.264; larger renditions are never requested.
+const MAX_HEIGHT: u16 = 1080;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +52,8 @@ fn read_video_details(body: impl Read, id: &str) -> Result<VideoDetails, Box<dyn
 #[derive(Deserialize)]
 struct Inventory {
     formats: Vec<Format>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,14 +79,36 @@ fn select_tracks(
     limit: u64,
     max_fps: f64,
 ) -> Result<(&str, Option<&str>), Box<dyn Error>> {
-    let has_named_audio = inventory.formats.iter().any(|format| {
-        format.language.is_some()
-            || format.language_preference.is_some_and(|rank| rank >= 0)
-            || format.format_note.as_deref().is_some_and(|note| {
-                let note = note.to_ascii_lowercase();
-                note.contains("dubbed") || note.contains("descriptive")
-            })
-    });
+    // yt-dlp marks the original rendition with language_preference = 10 only when
+    // the video actually has dubs or audio descriptions. A plain video carries no
+    // such marker at all (its only track is -1), so "no marker anywhere" means
+    // every AAC track is acceptable; with markers, only the original one is.
+    let marked_original = inventory
+        .formats
+        .iter()
+        .any(|format| format.language_preference == Some(10));
+    let not_dub_note = |note: Option<&str>| {
+        let note = note.unwrap_or_default().to_ascii_lowercase();
+        !(note.contains("drc") || note.contains("dubbed") || note.contains("descriptive"))
+    };
+    let original_audio = |format: &Format| {
+        format
+            .acodec
+            .as_deref()
+            .is_some_and(|codec| codec.starts_with("mp4a"))
+            && not_dub_note(format.format_note.as_deref())
+            && if marked_original {
+                format.language_preference == Some(10)
+            } else {
+                match (&format.language, &inventory.language) {
+                    (None, _) => true,
+                    (Some(track), Some(video)) => track == video,
+                    // YouTube labelled the track but the video language is
+                    // unknown: do not gamble on a dub.
+                    (Some(_), None) => false,
+                }
+            }
+    };
     let usable = |format: &&Format| {
         format.protocol.as_deref() == Some("https")
             && format.has_drm != Some(true)
@@ -92,17 +118,6 @@ fn select_tracks(
                 .format_id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    };
-    let original_audio = |format: &Format| {
-        format
-            .acodec
-            .as_deref()
-            .is_some_and(|codec| codec.starts_with("mp4a"))
-            && (format.language_preference == Some(10) || !has_named_audio)
-            && !format.format_note.as_deref().is_some_and(|note| {
-                let note = note.to_ascii_lowercase();
-                note.contains("drc") || note.contains("dubbed") || note.contains("descriptive")
-            })
     };
     let audio = inventory
         .formats
@@ -128,18 +143,30 @@ fn select_tracks(
                     .vcodec
                     .as_deref()
                     .is_some_and(|codec| codec.starts_with("avc1"))
-                && format.fps.is_some_and(|fps| (1.0..=max_fps).contains(&fps))
+                && format.fps.is_some_and(|fps| (1.0..=120.0).contains(&fps))
                 && format
                     .height
-                    .is_some_and(|height| (1..=720).contains(&height))
+                    .is_some_and(|height| (1..=MAX_HEIGHT).contains(&height))
                 && (original_audio(format)
                     || (audio.is_some() && format.acodec.as_deref() == Some("none")))
         })
+        // Resolution first: 1080p is the normal case and the glasses decode it,
+        // lower renditions are only the fallback. The frame-rate limit is a
+        // preference, not a veto: a 1080p60-only video still wins over 720p30.
         .max_by(|a, b| {
-            a.fps
-                .unwrap_or_default()
-                .total_cmp(&b.fps.unwrap_or_default())
-                .then_with(|| a.height.cmp(&b.height))
+            a.height
+                .cmp(&b.height)
+                .then_with(|| {
+                    let within = |format: &Format| {
+                        format.fps.is_some_and(|fps| fps <= max_fps)
+                    };
+                    within(a).cmp(&within(b))
+                })
+                .then_with(|| {
+                    a.fps
+                        .unwrap_or_default()
+                        .total_cmp(&b.fps.unwrap_or_default())
+                })
                 .then_with(|| original_audio(a).cmp(&original_audio(b)))
         })
         .ok_or("No compatible H.264 video and original AAC track within the cache limit")?;
@@ -237,6 +264,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefers_1080p_and_only_then_the_frame_rate_limit() {
+        let inventory: Inventory = serde_json::from_str(r#"{"language":"en","formats":[
+          {"format_id":"137","protocol":"https","ext":"mp4","vcodec":"avc1.640028","acodec":"none","fps":30,"height":1080},
+          {"format_id":"136","protocol":"https","ext":"mp4","vcodec":"avc1.4D401F","acodec":"none","fps":60,"height":720},
+          {"format_id":"140","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en","language_preference":-1}
+        ]}"#).unwrap();
+        assert_eq!(
+            select_tracks(&inventory, u64::MAX, 30.0).unwrap(),
+            ("137", Some("140"))
+        );
+        // A 60 fps upload only offers 1080p as 1080p60: resolution still wins.
+        let inventory: Inventory = serde_json::from_str(r#"{"language":"en","formats":[
+          {"format_id":"137","protocol":"https","ext":"mp4","vcodec":"avc1.640028","acodec":"none","fps":60,"height":1080},
+          {"format_id":"136","protocol":"https","ext":"mp4","vcodec":"avc1.4D401F","acodec":"none","fps":30,"height":720},
+          {"format_id":"140","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en","language_preference":-1}
+        ]}"#).unwrap();
+        assert_eq!(
+            select_tracks(&inventory, u64::MAX, 30.0).unwrap(),
+            ("137", Some("140"))
+        );
+    }
+
+    #[test]
+    fn selects_unmarked_original_audio_of_a_plain_video() {
+        // A video without dubs: yt-dlp marks its only AAC track -1 and the
+        // inventory carries the video language; nothing carries 10.
+        let inventory: Inventory = serde_json::from_str(r#"{"language":"en","formats":[
+          {"format_id":"136","protocol":"https","ext":"mp4","vcodec":"avc1.4D401F","acodec":"none","fps":25,"height":720},
+          {"format_id":"18","protocol":"https","ext":"mp4","vcodec":"avc1.42001E","acodec":"mp4a.40.2","fps":25,"height":360,"language":"en","language_preference":-1},
+          {"format_id":"140","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en","language_preference":-1}
+        ]}"#).unwrap();
+        assert_eq!(
+            select_tracks(&inventory, u64::MAX, 30.0).unwrap(),
+            ("136", Some("140"))
+        );
+    }
+
+    #[test]
+    fn rejects_every_dub_when_the_original_is_limited() {
+        let inventory: Inventory = serde_json::from_str(r#"{"language":"en-US","formats":[
+          {"format_id":"137","protocol":"https","ext":"mp4","vcodec":"avc1","acodec":"none","fps":25,"height":720},
+          {"format_id":"original","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"en-US","language_preference":10,"filesize":1000000},
+          {"format_id":"dub","protocol":"https","ext":"m4a","vcodec":"none","acodec":"mp4a.40.2","language":"de","language_preference":-1}
+        ]}"#).unwrap();
+        assert_eq!(
+            select_tracks(&inventory, 2_000_000, 30.0).unwrap(),
+            ("137", Some("original"))
+        );
+        let mut inventory = inventory;
+        inventory
+            .formats
+            .retain(|format| format.format_id != "original");
+        assert!(select_tracks(&inventory, 2_000_000, 30.0).is_err());
+    }
+
+    #[test]
     fn reads_full_description_from_embedded_json() {
         let html = br#"<script>var dummy = true; var ytInitialPlayerResponse = {"streamingData":{},"videoDetails":{"videoId":"aqz-KE-bpKQ","title":"Sample","shortDescription":"First line\n\u0412\u0438\u0434\u0435\u043e"}}</script>"#;
         let details = read_video_details(html.as_slice(), "aqz-KE-bpKQ").unwrap();
@@ -252,7 +335,7 @@ mod tests {
 
     #[test]
     fn selects_sixty_fps_with_original_audio_only() {
-        let inventory: Inventory = serde_json::from_str(r#"{"formats":[
+        let inventory: Inventory = serde_json::from_str(r#"{"language":"en","formats":[
           {"format_id":"720p60","protocol":"https","ext":"mp4","vcodec":"avc1","acodec":"none","fps":60,"height":720},
           {"format_id":"720p61","protocol":"https","ext":"mp4","vcodec":"avc1","acodec":"none","fps":61,"height":720},
           {"format_id":"av1","protocol":"https","ext":"mp4","vcodec":"av01","acodec":"none","fps":60,"height":720},
@@ -265,9 +348,9 @@ mod tests {
             ("720p60", Some("original"))
         );
         let mut inventory = inventory;
-        inventory
-            .formats
-            .retain(|format| format.format_id != "original");
+        inventory.formats.retain(|format| {
+            format.format_id != "original" && format.format_id != "unmarked"
+        });
         assert!(select_tracks(&inventory, u64::MAX, 60.0).is_err());
     }
 }
