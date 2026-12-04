@@ -28,8 +28,7 @@ if [ "$1" = search ]; then
         exit 0
     fi
     extractor=${XREAL_YT_DLP:-"$base/runtime/yt-dlp_linux_aarch64"}
-    quickjs=${XREAL_YT_QJS:-"$base/runtime/qjs"}
-    if [ ! -x "$extractor" ] || [ ! -x "$quickjs" ]; then
+    if [ ! -x "$extractor" ]; then
         printf '%s\n' 'Set up the ARM64 yt-dlp and QuickJS runtime first. See README.md.' >&2
         exit 1
     fi
@@ -37,7 +36,7 @@ if [ "$1" = search ]; then
     set --
     if [ -n "${XREAL_YT_PROXY:-}" ]; then set -- --proxy "$XREAL_YT_PROXY"; fi
     exec "$extractor" --ignore-config --no-plugin-dirs --no-cache-dir --no-playlist \
-        --use-extractors youtube:search --no-js-runtimes --js-runtimes "quickjs:$quickjs" \
+        --use-extractors youtube --no-js-runtimes \
         --socket-timeout 10 --retries 1 --flat-playlist --print "%(id)s${tab}%(title)s" \
         "$@" -- "ytsearch8:$query"
 fi
@@ -72,8 +71,7 @@ if [ "$action" = describe ]; then
 fi
 
 extractor=${XREAL_YT_DLP:-"$base/runtime/yt-dlp_linux_aarch64"}
-quickjs=${XREAL_YT_QJS:-"$base/runtime/qjs"}
-if [ ! -x "$extractor" ] || [ ! -x "$quickjs" ]; then
+if [ ! -x "$extractor" ]; then
     printf '%s\n' 'Set up the ARM64 yt-dlp and QuickJS runtime first. See README.md.' >&2
     exit 1
 fi
@@ -86,7 +84,7 @@ extract() {
         set -- --cookies "$cookies" "$@"
     fi
     "$extractor" --ignore-config --no-plugin-dirs --no-cache-dir --no-playlist \
-        --use-extractors youtube --no-js-runtimes --js-runtimes "quickjs:$quickjs" \
+        --use-extractors youtube --no-js-runtimes \
         --socket-timeout 10 --retries 1 --extractor-retries 1 "$@"
 }
 
@@ -147,6 +145,15 @@ if [ ! -s "$work/formats.json" ]; then
 fi
 export LD_LIBRARY_PATH="/lib:/usr/lib:/usrdata/pilot/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# tools/ffmpeg-tls.sh writes the path here when the private TLS build is enabled.
+# The player has DT_RPATH, which beats LD_LIBRARY_PATH, so LD_PRELOAD is the only
+# way to hand it a different libavformat without replacing the pilot copy.
+preload=
+tls_flag=${XREAL_YT_FFMPEG_TLS_FLAG:-/usrdata/opt/ffmpeg60/preload}
+if [ -r "$tls_flag" ]; then
+    preload=$(cat "$tls_flag")
+fi
+
 # The portal closes its screen and lets pilot go only after this hand-off, so it
 # runs once: a streaming attempt that falls back to a download must not repeat it.
 handed=0
@@ -195,14 +202,20 @@ if [ "${XREAL_YT_STREAM:-1}" != 0 ]; then
             "${XREAL_YT_FPS_MAX:-30}" 2>/dev/null) || continue
         media=
         audio=
-        if urls=$(extract --load-info-json "$work/formats.json" --format "$fmt" -g); then
+        # The dumped JSON already carries the signed URLs; a second yt-dlp run
+        # would cost another ~70 MB of RAM on a 244 MB device.
+        urls=
+        if ! urls=$("$metadata" urls "$work/formats.json" "$fmt"); then
+            urls=$(extract --load-info-json "$work/formats.json" --format "$fmt" -g) || urls=
+        fi
+        if [ -n "$urls" ]; then
             media=$(printf '%s\n' "$urls" | sed -n '1p')
             audio=$(printf '%s\n' "$urls" | sed -n '2p')
         fi
         [ -n "$media" ] || continue
         handoff
         status=0
-        XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
+        LD_PRELOAD=$preload XREAL_YT_VIDEO_URL=$media XREAL_YT_AUDIO_URL=${audio:-} \
             "$metadata" watch "$video" "$work/formats.json" "$player" --pause-pilot --hwdecode \
             || status=$?
         [ "$status" = 4 ] || finish "$status"
@@ -236,5 +249,5 @@ if [ ! -s "$work/track.mp4" ]; then
 fi
 handoff
 status=0
-"$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
+LD_PRELOAD=$preload "$metadata" watch "$video" "$work/formats.json" "$player" "$@" "$work/track.mp4" || status=$?
 finish "$status"

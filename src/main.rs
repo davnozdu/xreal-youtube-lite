@@ -74,6 +74,8 @@ struct Format {
     language_preference: Option<i16>,
     format_note: Option<String>,
     has_drm: Option<bool>,
+    #[serde(default)]
+    url: String,
 }
 
 fn select_tracks(
@@ -214,6 +216,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             0 => Ok(()),
             code => std::process::exit(code),
         };
+    }
+    if id == "urls" {
+        let path = args.next().ok_or("Missing format inventory")?;
+        let format = args.next().ok_or("Missing format list")?;
+        let inventory: Inventory = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut out = Vec::new();
+        for part in format.split(',') {
+            // A trailing -N is the audio track id chosen by select, not part of
+            // the format id.
+            let wanted = part.split('-').next().unwrap_or(part);
+            let found = inventory
+                .formats
+                .iter()
+                .find(|format| format.format_id == wanted)
+                .ok_or_else(|| format!("Format {wanted} is not in the inventory"))?;
+            if found.url.is_empty() {
+                return Err(format!("Format {wanted} carries no direct URL").into());
+            }
+            out.push(found.url.clone());
+        }
+        for url in out {
+            println!("{url}");
+        }
+        return Ok(());
     }
     if id == "serve" {
         let video = args.next().ok_or("Missing upstream URL")?;
