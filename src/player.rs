@@ -85,8 +85,9 @@ pub fn watch(
     let control_fd = control.as_raw_fd();
     let status_fd = status.as_raw_fd();
     let mut command = Command::new(player);
+    // The player stops parsing at the first non-flag argument, so its own
+    // options must come before the caller's list, which ends with the media path.
     command
-        .args(&owned)
         .arg("--status-fd")
         .arg(status_fd.to_string())
         .arg("--control-fd")
@@ -94,6 +95,7 @@ pub fn watch(
     if let Some(ms) = resume {
         command.arg("--start-ms").arg(ms.to_string());
     }
+    command.args(&owned);
     // The player wants nonblocking writes on the control pipe; the descriptors
     // have to survive exec in the child only.
     unsafe {

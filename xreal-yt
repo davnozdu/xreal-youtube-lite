@@ -119,11 +119,28 @@ if [ "${XREAL_YT_SPONSORBLOCK:-0}" = 1 ]; then
     set -- --sponsorblock-mark sponsor --no-embed-chapters
 fi
 video_url="https://www.youtube.com/watch?v=$video"
-if ! extract "$@" --dump-single-json --match-filter '!is_live' -- "$video_url" > "$work/formats.json"; then
-    [ "$#" -gt 0 ] || exit 1
-    printf '%s\n' 'Retrying format lookup without SponsorBlock.' >&2
-    extract --dump-single-json --match-filter '!is_live' -- "$video_url" > "$work/formats.json"
-fi
+# Escalate the lookup instead of giving up: SponsorBlock can block the request,
+# and a browser cookie jar that YouTube rotated makes yt-dlp demand a sign-in —
+# the same video plays fine without those cookies.
+while :; do
+    if extract "$@" --dump-single-json --match-filter '!is_live' -- "$video_url" \
+        > "$work/formats.json" 2>"$work/lookup.err"; then
+        break
+    fi
+    if [ "$#" -gt 0 ]; then
+        set --
+        printf '%s\n' 'Retrying the format lookup without SponsorBlock.' >&2
+        continue
+    fi
+    if [ -n "${cookies:-}" ]; then
+        cookies=
+        printf '%s\n' 'The saved browser cookies were rejected, retrying without them.' >&2
+        continue
+    fi
+    printf '%s\n' 'The video formats could not be read:' >&2
+    tail -3 "$work/lookup.err" >&2
+    exit 1
+done
 if [ ! -s "$work/formats.json" ]; then
     printf '%s\n' 'No recorded video was found.' >&2
     exit 1
@@ -165,6 +182,12 @@ finish() {
     fi
     exit "$1"
 }
+
+# A stale player holds the display pool (1080p then fails with "Cannot create the
+# display buffer pool"), so the new video replaces any running one, like Plex does.
+for stale in $(pidof xreal_miniplay); do
+    kill "$stale" 2>/dev/null || true
+done
 
 # yt-dlp hands out the signed googlevideo URLs; the player opens them directly
 # over HTTPS and starts on the first buffered seconds instead of waiting for the
