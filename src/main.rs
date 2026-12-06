@@ -285,19 +285,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    if id == "serve" {
-        let video = args.next().ok_or("Missing upstream URL")?;
-        let audio = args.next();
-        let proxy = proxy::start(&video, audio.as_deref(), false)?;
-        println!("{}", proxy.video);
-        if let Some(audio) = &proxy.audio {
-            println!("{audio}");
-        }
-        // The accepting thread is detached: keep the process alive for the player.
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        }
-    }
     if id == "select" {
         let path = args.next().ok_or("Missing format inventory")?;
         let limit: u64 = args.next().ok_or("Missing cache limit")?.parse()?;

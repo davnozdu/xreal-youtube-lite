@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (not Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
@@ -27,6 +27,8 @@ type Streams = Mutex<HashMap<String, (String, Option<String>)>>;
 /// it again. YouTube's URLs stay valid for hours, so half an hour of caching is safe.
 static RESOLVED: Mutex<Option<(HashMap<String, (String, Option<String>, std::time::Instant)>, )>> =
     Mutex::new(None);
+type Waiter = Arc<(Mutex<Option<Option<(String, Option<String>)>>>, Condvar)>;
+static IN_FLIGHT: Mutex<Option<HashMap<String, Waiter>>> = Mutex::new(None);
 const RESOLVE_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
 
 fn agent() -> ureq::Agent {
@@ -489,7 +491,33 @@ fn innertube_player(
     None
 }
 
+/// Temporarily raises the CPU ceiling while yt-dlp (Python) resolves a stream,
+/// then restores the previous limit immediately so the glasses stay cool.
+struct CpuBoost {
+    previous: Option<String>,
+}
+
+impl CpuBoost {
+    const PATH: &'static str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
+    fn enter() -> Self {
+        let previous = std::fs::read_to_string(Self::PATH).ok();
+        if previous.is_some() {
+            let _ = std::fs::write(Self::PATH, "1920000\n");
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for CpuBoost {
+    fn drop(&mut self) {
+        if let Some(prev) = &self.previous {
+            let _ = std::fs::write(Self::PATH, prev);
+        }
+    }
+}
+
 fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> Option<(String, Option<String>)> {
+    let _boost = CpuBoost::enter();
     let ytdlp = std::env::var("XREAL_YT_DLP")
         .map(PathBuf::from)
         .unwrap_or_else(|_| state.parent().unwrap_or(&state).join("runtime/yt-dlp_linux_aarch64"));
@@ -498,6 +526,12 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
     );
     let mut command = Command::new(&ytdlp);
     command
+        .arg("--ignore-config")
+        .arg("--no-plugin-dirs")
+        .arg("--no-cache-dir")
+        .arg("--no-playlist")
+        .arg("--use-extractors").arg("youtube")
+        .arg("--no-js-runtimes")
         .arg("--no-warnings")
         .arg("-f")
         .arg(format)
@@ -505,7 +539,8 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
         .arg("--no-progress")
         /* Without a network these two turn a five-minute stall into a quick failure. */
         .arg("--socket-timeout").arg("10")
-        .arg("--retries").arg("2")
+        .arg("--retries").arg("1")
+        .arg("--extractor-retries").arg("1")
         .arg(format!("https://www.youtube.com/watch?v={id}"));
     if state.join("cookies.txt").exists() {
         command.arg("--cookies").arg(state.join("cookies.txt"));
@@ -570,7 +605,8 @@ fn resolve(agent: &ureq::Agent, state: &PathBuf, id: &str, max_height: i32) -> O
     video.map(|url| (url, audio))
 }
 
-/// resolve() behind the cache; also keeps yt-dlp's complaint so a failure can be logged.
+/// resolve() behind the cache + in-flight deduplication so /prepare/<id> and /play/<id>
+/// share one yt-dlp run instead of launching two.
 fn resolve_cached(
     agent: &ureq::Agent,
     state: &PathBuf,
@@ -588,6 +624,29 @@ fn resolve_cached(
         }
         cache.0.remove(id);
     }
+    let waiter = {
+        let mut guard = IN_FLIGHT.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(id) {
+            Err(Arc::clone(existing))
+        } else {
+            let entry = Arc::new((Mutex::new(None), Condvar::new()));
+            map.insert(id.to_string(), Arc::clone(&entry));
+            Ok(entry)
+        }
+    };
+    let entry = match waiter {
+        Err(existing) => {
+            let (lock, cv) = &*existing;
+            let mut done = lock.lock().unwrap();
+            while done.is_none() {
+                done = cv.wait(done).unwrap();
+            }
+            return done.clone().flatten();
+        }
+        Ok(entry) => entry,
+    };
+
     let started = std::time::Instant::now();
     /* Off by default: in 2026 every client that still returns direct URLs wants a PO token,
      * which only yt-dlp can mint here, so the direct call just adds two failed round trips.
@@ -616,11 +675,23 @@ fn resolve_cached(
         let cache = guard.get_or_insert_with(|| (HashMap::new(), ));
         cache.0.insert(id.to_string(), (video, audio, std::time::Instant::now()));
     }
+    {
+        let mut guard = IN_FLIGHT.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            map.remove(id);
+        }
+    }
+    {
+        let (lock, cv) = &*entry;
+        *lock.lock().unwrap() = Some(resolved.clone());
+        cv.notify_all();
+    }
     resolved
 }
 
 fn handle(
     mut stream: TcpStream,
+    agent: Arc<ureq::Agent>,
     state: &PathBuf,
     streams: &Streams,
     pending: &Mutex<Option<auth::DeviceLogin>>,
@@ -631,7 +702,9 @@ fn handle(
     if reader.read_line(&mut line)? == 0 {
         return Ok(());
     }
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
     eprintln!("{path}");
     let mut range = None;
     let mut user_agent = String::new();
@@ -653,7 +726,6 @@ fn handle(
         }
     }
     let _ = user_agent;
-    let agent = agent();
 
     if path.starts_with("/v/") || path.starts_with("/a/") {
         let audio = path.starts_with("/a/");
@@ -672,7 +744,7 @@ fn handle(
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
             return Ok(());
         };
-        return proxy_body(stream, &agent, &upstream, range.as_deref());
+        return proxy_body(stream, &agent, &upstream, &method, !audio, range.as_deref());
     }
 
     let (route, query) = match path.split_once('?') {
@@ -751,6 +823,23 @@ fn handle(
                 *pending.lock().unwrap() = None;
             }
             format!("<MediaContainer><Signin state=\"{state}\"/></MediaContainer>").into_bytes()
+        }
+        "/:/timeline" | "/timeline" => b"<MediaContainer/>".to_vec(),
+        route if route.starts_with("/prepare/") => {
+            let id = route.trim_start_matches("/prepare/").to_string();
+            if id.len() == 11 {
+                let max_height: i32 = param("max")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1080);
+                let bg_agent = Arc::clone(&agent);
+                let bg_state = state.clone();
+                thread::spawn(move || {
+                    let token = auth::access_token(&bg_agent).ok().flatten();
+                    let token = token.as_ref().map(|access| access.token.as_str());
+                    let _ = resolve_cached(&bg_agent, &bg_state, &id, max_height, token);
+                });
+            }
+            b"<MediaContainer/>".to_vec()
         }
         "/play" => return empty(stream, 404),
         route if route.starts_with("/play/") => {
@@ -860,6 +949,8 @@ fn proxy_body(
     mut stream: TcpStream,
     agent: &ureq::Agent,
     upstream: &str,
+    method: &str,
+    is_video: bool,
     range: Option<&str>,
 ) -> std::io::Result<()> {
     let mut call = agent
@@ -868,6 +959,8 @@ fn proxy_body(
         .header("Accept-Encoding", "identity");
     if let Some(range) = range {
         call = call.header("Range", range);
+    } else if method == "HEAD" {
+        call = call.header("Range", "bytes=0-0");
     }
     let response = match call.call() {
         Ok(response) => response,
@@ -894,10 +987,35 @@ fn proxy_body(
     }
     head.push_str("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    if status == 416 {
+    if method == "HEAD" || status == 416 {
         return Ok(());
     }
-    let mut body = response.into_body().into_reader();
+    let open_range = range.is_none_or(|r| r.ends_with('-'));
+    let from_start = range.is_none() || range == Some("bytes=0-");
+    let prebuffer_on = std::env::var("XREAL_YT_PREBUFFER").as_deref() != Ok("0");
+    let length = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let body = response.into_body().into_reader();
+    if is_video && open_range && matches!(status, 200 | 206) {
+        let target = if prebuffer_on
+            && from_start
+            && length.is_none_or(|len| len >= crate::proxy::STARTUP_BYTES as u64)
+        {
+            crate::proxy::STARTUP_BYTES
+        } else {
+            0
+        };
+        let timeout = if target > 0 {
+            crate::proxy::STARTUP_TIMEOUT
+        } else {
+            std::time::Duration::ZERO
+        };
+        return crate::proxy::buffered_body(body, &mut stream, target, timeout);
+    }
+    let mut body = body;
     let mut buffer = vec![0; 64 * 1024];
     loop {
         match body.read(&mut buffer) {
@@ -923,17 +1041,19 @@ pub fn serve(state: PathBuf, port: u16) -> std::io::Result<()> {
         Err(_) => (TcpListener::bind(("0.0.0.0", port))?, crate::local_ip()),
     };
     println!("URL=http://{host}:{port}");
+    let shared_agent = Arc::new(agent());
     let streams: Streams = Mutex::new(HashMap::new());
-    let streams = std::sync::Arc::new(streams);
-    let pending: std::sync::Arc<Mutex<Option<auth::DeviceLogin>>> =
-        std::sync::Arc::new(Mutex::new(None));
+    let streams = Arc::new(streams);
+    let pending: Arc<Mutex<Option<auth::DeviceLogin>>> =
+        Arc::new(Mutex::new(None));
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
+        let agent = Arc::clone(&shared_agent);
         let state = state.clone();
         let streams = streams.clone();
         let pending = pending.clone();
         thread::spawn(move || {
-            let _ = handle(stream, &state, &streams, &pending);
+            let _ = handle(stream, agent, &state, &streams, &pending);
         });
     }
     Ok(())

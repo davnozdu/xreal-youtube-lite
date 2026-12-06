@@ -13,9 +13,21 @@ use std::time::{Duration, Instant};
 
 const USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (not Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
 const CHUNK_BYTES: usize = 64 * 1024;
-const STARTUP_BYTES: usize = 1536 * 1024;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const STARTUP_BYTES: usize = 1024 * 1024;
+pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_AHEAD_CHUNKS: usize = 8;
+
+pub(crate) fn build_agent() -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder().http_status_as_error(false);
+    if let Ok(url) = std::env::var("XREAL_YT_PROXY") {
+        if !url.is_empty() {
+            if let Ok(proxy) = ureq::Proxy::new(&url) {
+                config = config.proxy(Some(proxy));
+            }
+        }
+    }
+    config.build().new_agent()
+}
 
 pub struct Proxy {
     pub video: String,
@@ -71,14 +83,16 @@ pub fn start(video: &str, audio: Option<&str>, prebuffer: bool) -> io::Result<Pr
     let audio_url = audio.map(|value| value.to_string());
     let startup = Arc::new(AtomicBool::new(prebuffer));
     let startup_flag = Arc::clone(&startup);
+    let agent = Arc::new(build_agent());
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let video = video_url.clone();
             let audio = audio_url.clone();
             let startup = Arc::clone(&startup_flag);
+            let agent = Arc::clone(&agent);
             thread::spawn(move || {
-                let _ = serve(stream, &video, audio.as_deref(), &startup);
+                let _ = serve(stream, &agent, &video, audio.as_deref(), &startup);
             });
         }
     });
@@ -89,7 +103,13 @@ pub fn start(video: &str, audio: Option<&str>, prebuffer: bool) -> io::Result<Pr
     })
 }
 
-fn serve(stream: TcpStream, video: &str, audio: Option<&str>, startup: &AtomicBool) -> io::Result<()> {
+fn serve(
+    stream: TcpStream,
+    agent: &ureq::Agent,
+    video: &str,
+    audio: Option<&str>,
+    startup: &AtomicBool,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let Some(request) = parse_request(&mut reader)? else {
@@ -103,17 +123,6 @@ fn serve(stream: TcpStream, video: &str, audio: Option<&str>, startup: &AtomicBo
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
             return Ok(());
         }
-    };
-    let agent = {
-        let mut config = ureq::Agent::config_builder().http_status_as_error(false);
-        if let Ok(url) = std::env::var("XREAL_YT_PROXY") {
-            if !url.is_empty() {
-                if let Ok(proxy) = ureq::Proxy::new(&url) {
-                    config = config.proxy(Some(proxy));
-                }
-            }
-        }
-        config.build().new_agent()
     };
     let mut call = agent
         .get(upstream)
@@ -178,7 +187,7 @@ fn serve(stream: TcpStream, video: &str, audio: Option<&str>, startup: &AtomicBo
     }
 }
 
-fn buffered_body(
+pub(crate) fn buffered_body(
     mut body: impl Read + Send + 'static,
     stream: &mut impl Write,
     target: usize,
@@ -219,12 +228,14 @@ fn buffered_body(
             Err(_) => break,
         }
     }
-    eprintln!(
-        "[yt-proxy] video prebuffer: {} KiB in {} ms",
-        prefix.len() / 1024,
-        start.elapsed().as_millis()
-    );
-    stream.write_all(&prefix)?;
+    if target > 0 {
+        eprintln!(
+            "[yt-proxy] video prebuffer: {} KiB in {} ms",
+            prefix.len() / 1024,
+            start.elapsed().as_millis()
+        );
+        stream.write_all(&prefix)?;
+    }
     drop(prefix);
     for chunk in receiver {
         stream.write_all(&chunk?)?;
