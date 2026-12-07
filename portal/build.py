@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Local portal using the existing XREAL Plex screen and keyboard.
+"""Build the Local portal using the existing XREAL Plex screen and the shared keyboard (third_party/xreal-kbd).
 
 The portal is the xreal-plex client at a pinned commit plus `local.inc`: a
 "YouTube Local" mode that runs /usrdata/opt/packages/youtube-local/xreal-yt
@@ -85,6 +85,12 @@ def main():
             subprocess.run(["git", "-C", str(args.upstream), "archive", BASE], stdout=file, check=True)
         subprocess.run(["tar", "-xf", str(archive), "-C", str(source)], check=True)
         shutil.copyfile(ROOT / "local.inc", source / "src/local.inc")
+        # The keyboard is the shared one (submodule davnozdu/xreal-kbd), not the copy in the pinned xreal-plex.
+        kbd = ROOT.parent / "third_party/xreal-kbd"
+        if not (kbd / "kbd.c").exists():
+            raise SystemExit("third_party/xreal-kbd is empty: git submodule update --init")
+        for name in ("kbd.c", "kbd.h"):
+            shutil.copyfile(kbd / name, source / "src" / name)
 
         # Google hands the TV device flow its activation page at google.com/device:
         # youtube.com/activate rejects codes issued by the Cobalt client.
