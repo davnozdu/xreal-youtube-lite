@@ -1,5 +1,7 @@
 # XREAL YouTube Lite
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Клиент для Linux ARM64 на XREAL One Pro. Принимает ссылку или ID одного ролика. Команда `describe` получает название и полное описание по HTTPS. После входа она использует YouTube Data API, а без учётной записи читает публичную страницу ролика. `search` ищет через аккаунт, а без входа — через `yt-dlp`. `play` играет ролик потоком: подписанные адреса googlevideo идут через локальный прокси в `xreal_miniplay` с аппаратным декодированием; если поток не поднялся, клиент скачивает дорожки и играет файл.
 
 ## Профиль воспроизведения
@@ -113,3 +115,13 @@ CC_aarch64_unknown_linux_musl="$cross_dir/arm64-cc" \
 ```
 
 Бинарник находится в `target/aarch64-unknown-linux-musl/release/xreal-yt-meta`.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
