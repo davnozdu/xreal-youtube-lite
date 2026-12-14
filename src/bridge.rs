@@ -131,9 +131,27 @@ fn parse_duration(text: &str) -> Option<i64> {
     Some(seconds * 1000)
 }
 
+fn find_i64(node: &Value, key: &str) -> Option<i64> {
+    match node {
+        Value::Object(map) => {
+            if let Some(v) = map.get(key) {
+                if let Some(n) = v.as_i64() { return Some(n); }
+                if let Some(f) = v.as_f64() { return Some(f as i64); }
+                if let Some(s) = v.as_str() { if let Ok(n) = s.parse::<i64>() { return Some(n); } }
+            }
+            for value in map.values() {
+                if let Some(found) = find_i64(value, key) { return Some(found); }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(|item| find_i64(item, key)),
+        _ => None,
+    }
+}
+
 /// A YouTube TV tile: `<header>` carries the thumbnail and the length,
 /// `<metadata>` the title and the owner line.
-fn tile_item(tile: &Value) -> Option<(String, String, String, String, i64)> {
+fn tile_item(tile: &Value) -> Option<(String, String, String, String, i64, i64)> {
     if tile.to_string().contains("adBadgeViewModel") {
         return None;
     }
@@ -164,7 +182,8 @@ fn tile_item(tile: &Value) -> Option<(String, String, String, String, i64)> {
         .pointer("/metadata/tileMetadataRenderer/lines/0/lineRenderer/items/0/lineItemRenderer/text")
         .map(text_of)
         .unwrap_or_default();
-    let mut duration = 0;
+    let mut duration = 0i64;
+    let mut percent_watched = 0i64;
     if let Some(overlays) = tile
         .pointer("/header/tileHeaderRenderer/thumbnailOverlays")
         .and_then(Value::as_array)
@@ -176,16 +195,28 @@ fn tile_item(tile: &Value) -> Option<(String, String, String, String, i64)> {
             {
                 if let Some(ms) = parse_duration(text) {
                     duration = ms;
-                    break;
                 }
+            }
+            if let Some(pct) = overlay
+                .pointer("/thumbnailOverlayResumePlaybackRenderer/percentDurationWatched")
+                .and_then(Value::as_i64)
+            {
+                percent_watched = pct;
             }
         }
     }
-    Some((id, title, channel, thumb, duration))
+    let mut offset_ms = find_i64(tile, "startTimeSeconds")
+        .filter(|&s| s > 0)
+        .map(|s| s * 1000)
+        .unwrap_or(0);
+    if offset_ms == 0 && percent_watched > 0 && percent_watched < 95 && duration > 0 {
+        offset_ms = (duration * percent_watched) / 100;
+    }
+    Some((id, title, channel, thumb, duration, offset_ms))
 }
 
 /// Walks the response and collects every video card, whatever the renderer name.
-fn collect(node: &Value, out: &mut Vec<(String, String, String, String, i64)>) {
+fn collect(node: &Value, out: &mut Vec<(String, String, String, String, i64, i64)>) {
     if out.len() >= 60 {
         return;
     }
@@ -227,8 +258,19 @@ fn collect(node: &Value, out: &mut Vec<(String, String, String, String, i64)>) {
                                 .map(text_of)
                                 .and_then(|text| parse_duration(&text))
                                 .unwrap_or(0);
+                            let mut offset_ms = find_i64(value, "startTimeSeconds")
+                                .filter(|&s| s > 0)
+                                .map(|s| s * 1000)
+                                .unwrap_or(0);
+                            if offset_ms == 0 && duration > 0 {
+                                if let Some(pct) = find_i64(value, "percentDurationWatched") {
+                                    if pct > 0 && pct < 95 {
+                                        offset_ms = (duration * pct) / 100;
+                                    }
+                                }
+                            }
                             if !title.is_empty() {
-                                out.push((id.to_string(), title, channel, thumb, duration));
+                                out.push((id.to_string(), title, channel, thumb, duration, offset_ms));
                             }
                         }
                     }
@@ -246,47 +288,185 @@ fn collect(node: &Value, out: &mut Vec<(String, String, String, String, i64)>) {
 }
 
 fn browse(agent: &ureq::Agent, browse_id: &str, token: Option<&str>) -> Result<Value, String> {
-    let mut body = serde_json::json!({
-        "context": {"client": {"clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": "en", "gl": "US"}},
-        "browseId": browse_id
-    });
-    if let Some(token) = token {
-        body["context"]["client"]["clientName"] = serde_json::json!("TVHTML5");
-        let _ = token;
+    let mut tok = token.map(str::to_string);
+    for attempt in 0..2 {
+        let body = serde_json::json!({
+            "context": {"client": {"clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": "ru", "gl": "US"}},
+            "browseId": browse_id
+        });
+        let mut request = agent
+            .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", TV_UA)
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", TV_VERSION)
+            .header("Origin", "https://www.youtube.com");
+        if let Some(ref t) = tok {
+            request = request.header("Authorization", format!("Bearer {t}"));
+        }
+        let response = request.send(body.to_string()).map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        if status == 401 && attempt == 0 {
+            if let Ok(Some(refreshed)) = auth::force_refresh(agent) {
+                tok = Some(refreshed.token);
+                continue;
+            }
+        }
+        if status >= 400 {
+            return Err(format!("YouTube HTTP {status}"));
+        }
+        return serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
+            .map_err(|error| error.to_string());
     }
-    let mut request = agent
-        .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("User-Agent", TV_UA)
-        .header("X-YouTube-Client-Name", "7")
-        .header("X-YouTube-Client-Version", TV_VERSION)
-        .header("Origin", "https://www.youtube.com");
-    if let Some(token) = token {
-        request = request.header("Authorization", format!("Bearer {token}"));
-    }
-    let response = request.send(body.to_string()).map_err(|error| error.to_string())?;
-    serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
-        .map_err(|error| error.to_string())
+    Err("YouTube HTTP 401".into())
 }
 
 fn search(agent: &ureq::Agent, query: &str, token: Option<&str>) -> Result<Value, String> {
-    let body = serde_json::json!({
-        "context": {"client": {"clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": "en", "gl": "US"}},
-        "query": query
-    });
-    let mut request = agent
-        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("User-Agent", TV_UA)
-        .header("X-YouTube-Client-Name", "7")
-        .header("X-YouTube-Client-Version", TV_VERSION)
-        .header("Origin", "https://www.youtube.com");
-    if let Some(token) = token {
-        request = request.header("Authorization", format!("Bearer {token}"));
+    let mut tok = token.map(str::to_string);
+    for attempt in 0..2 {
+        let body = serde_json::json!({
+            "context": {"client": {"clientName": "TVHTML5", "clientVersion": TV_VERSION, "hl": "ru", "gl": "US"}},
+            "query": query
+        });
+        let mut request = agent
+            .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", TV_UA)
+            .header("X-YouTube-Client-Name", "7")
+            .header("X-YouTube-Client-Version", TV_VERSION)
+            .header("Origin", "https://www.youtube.com");
+        if let Some(ref t) = tok {
+            request = request.header("Authorization", format!("Bearer {t}"));
+        }
+        let response = request.send(body.to_string()).map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        if status == 401 && attempt == 0 {
+            if let Ok(Some(refreshed)) = auth::force_refresh(agent) {
+                tok = Some(refreshed.token);
+                continue;
+            }
+        }
+        if status >= 400 {
+            return Err(format!("YouTube HTTP {status}"));
+        }
+        return serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
+            .map_err(|error| error.to_string());
     }
-    let response = request.send(body.to_string()).map_err(|error| error.to_string())?;
-    serde_json::from_reader(response.into_body().into_reader().take(3 * 1024 * 1024))
-        .map_err(|error| error.to_string())
+    Err("YouTube HTTP 401".into())
+}
+
+fn sponsor_off_path(state: &PathBuf) -> PathBuf {
+    state.join("sponsorblock-off")
+}
+
+fn sponsor_enabled(state: &PathBuf) -> bool {
+    !sponsor_off_path(state).exists()
+}
+
+fn sponsor_settings_xml(state: &PathBuf) -> String {
+    let on = sponsor_enabled(state);
+    format!(
+        "<MediaContainer>\
+         <Directory title=\"SponsorBlock: {}\" key=\"/settings/toggle?category=enabled\"/>\
+         </MediaContainer>",
+        if on { "ВКЛ" } else { "ВЫКЛ" }
+    )
+}
+
+fn sponsor_xml(agent: &ureq::Agent, id: &str, state: &PathBuf) -> String {
+    if !sponsor_enabled(state) || id.len() != 11 {
+        return String::new();
+    }
+    let url = format!(
+        "https://sponsor.ajay.app/api/skipSegments?videoID={id}&categories=%5B%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22%2C%22intro%22%2C%22outro%22%2C%22filler%22%2C%22hook%22%5D"
+    );
+    let Ok(resp) = agent.get(&url).header("User-Agent", "xreal-youtube-lite/1.0").call() else {
+        return String::new();
+    };
+    if resp.status().as_u16() != 200 {
+        return String::new();
+    }
+    let Ok(val) = serde_json::from_reader::<_, Value>(resp.into_body().into_reader().take(128 * 1024)) else {
+        return String::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut xml = String::new();
+    for seg in arr {
+        let action = seg.get("actionType").and_then(Value::as_str).unwrap_or("skip");
+        if action != "skip" {
+            continue;
+        }
+        let cat = seg.get("category").and_then(Value::as_str).unwrap_or("sponsor");
+        let Some(pair) = seg.get("segment").and_then(Value::as_array) else { continue };
+        if pair.len() < 2 { continue; }
+        let (Some(start), Some(end)) = (pair[0].as_f64(), pair[1].as_f64()) else { continue };
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start { continue; }
+        let start_ms = (start * 1000.0) as i64;
+        let end_ms = (end * 1000.0).ceil() as i64;
+        xml.push_str(&format!(
+            "<Skip start=\"{start_ms}\" end=\"{end_ms}\" category=\"{}\"/>",
+            escape(cat)
+        ));
+    }
+    xml
+}
+
+fn collect_playlists(node: &Value, out: &mut Vec<(String, String, String)>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(tile) = map.get("tileRenderer") {
+                let bid = tile
+                    .pointer("/onSelectCommand/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if bid.starts_with("VL") || bid.starts_with("FE") && bid != "FEwhat_to_watch" {
+                    let title = tile
+                        .pointer("/metadata/tileMetadataRenderer/title")
+                        .map(text_of)
+                        .unwrap_or_default();
+                    let thumb = tile
+                        .pointer("/header/tileHeaderRenderer/thumbnail/thumbnails/0/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !title.is_empty() && !out.iter().any(|(id, _, _)| id == bid) {
+                        out.push((bid.to_string(), title, thumb));
+                    }
+                    return;
+                }
+            }
+            for value in map.values() {
+                collect_playlists(value, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_playlists(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn playlists_xml(items: &[(String, String, String)]) -> String {
+    let mut xml = String::from("<MediaContainer>");
+    for (id, title, thumb) in items {
+        let thumb_attr = if thumb.is_empty() {
+            String::new()
+        } else {
+            format!("/thumb?u={}", thumb.replace('%', "%25").replace(' ', "%20"))
+        };
+        xml.push_str(&format!(
+            "<Directory type=\"playlist\" key=\"/playlist?id={}\" title=\"{}\" thumb=\"{}\"/>",
+            escape(id),
+            escape(title),
+            escape(&thumb_attr)
+        ));
+    }
+    xml.push_str("</MediaContainer>");
+    xml
 }
 
 /// Anonymous search still works through the web client; the TV one needs a
@@ -309,9 +489,36 @@ fn web_search(agent: &ureq::Agent, query: &str) -> Result<Value, String> {
         .map_err(|error| error.to_string())
 }
 
-fn list_xml(items: &[(String, String, String, String, i64)]) -> String {
+fn load_positions(state: &PathBuf) -> HashMap<String, i64> {
+    let path = state.join("positions.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return HashMap::new(); };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_position(state: &PathBuf, id: &str, time_ms: i64, duration_ms: i64) {
+    if id.len() != 11 { return; }
+    let mut map = load_positions(state);
+    if duration_ms > 0 && (time_ms >= duration_ms * 9 / 10 || time_ms > duration_ms - 30_000) {
+        map.remove(id);
+    } else if time_ms > 5_000 {
+        map.insert(id.to_string(), time_ms);
+    }
+    if map.len() > 200 {
+        let drop_key = map.keys().next().cloned();
+        if let Some(k) = drop_key { map.remove(&k); }
+    }
+    if let Ok(json) = serde_json::to_string(&map) {
+        let tmp = state.join("positions.json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, state.join("positions.json"));
+        }
+    }
+}
+
+fn list_xml(items: &[(String, String, String, String, i64, i64)], state: &PathBuf) -> String {
+    let local_pos = load_positions(state);
     let mut xml = String::from("<MediaContainer>");
-    for (id, title, channel, thumb, duration) in items {
+    for (id, title, channel, thumb, duration, yt_offset) in items {
         /* hq720 previews are ~200 KB each and the grid shows them at 400x225,
            so ask YouTube for the 480x360 variant: same look, a tenth of the data
            and a tenth of the JPEG decoding on the A53. */
@@ -325,8 +532,15 @@ fn list_xml(items: &[(String, String, String, String, i64)]) -> String {
         } else {
             format!("/thumb?u={}", small.replace('%', "%25").replace(' ', "%20"))
         };
+        let saved = local_pos.get(id).copied().unwrap_or(0);
+        let offset = (*yt_offset).max(saved);
+        let offset_attr = if offset > 5_000 {
+            format!(" viewOffset=\"{offset}\"")
+        } else {
+            String::new()
+        };
         xml.push_str(&format!(
-            "<Video type=\"episode\" key=\"{id}\" ratingKey=\"{id}\" title=\"{}\" grandparentTitle=\"{}\" summary=\"{}\" thumb=\"{}\" duration=\"{}\"/>",
+            "<Video type=\"episode\" key=\"{id}\" ratingKey=\"{id}\" title=\"{}\" grandparentTitle=\"{}\" summary=\"{}\" thumb=\"{}\" duration=\"{}\"{offset_attr}/>",
             escape(title),
             escape(channel),
             escape(channel),
@@ -410,8 +624,9 @@ fn player_for(
         .header("Origin", "https://www.youtube.com");
     if let Some(key) = client.key {
         request = request.header("X-Goog-Api-Key", key);
-    }
-    if let Some(token) = token {
+    } else if let Some(token) = token {
+        /* Only send the TV OAuth token to TVHTML5; ANDROID_VR / IOS reject a
+         * TV-scoped Bearer token with 401/403 and force a slow 10 s yt-dlp fallback. */
         request = request.header("Authorization", format!("Bearer {token}"));
     }
     let response = request.send(body.to_string()).ok()?;
@@ -763,11 +978,23 @@ fn handle(
             let xml = "<MediaContainer>\
                 <Directory title=\"Рекомендованные\" key=\"/home\"/>\
                 <Directory title=\"Подписки\" key=\"/subs\"/>\
+                <Directory title=\"Плейлисты\" key=\"/playlists\"/>\
                 <Directory title=\"История\" key=\"/history\"/>\
                 <Directory title=\"Музыка\" key=\"/music\"/>\
                 <Directory title=\"В тренде\" key=\"/trending\"/>\
+                <Directory title=\"Настройки\" key=\"/settings\"/>\
                 </MediaContainer>";
             xml.as_bytes().to_vec()
+        }
+        "/settings" => sponsor_settings_xml(state).into_bytes(),
+        "/settings/toggle" => {
+            let off = sponsor_off_path(state);
+            if off.exists() {
+                let _ = std::fs::remove_file(&off);
+            } else {
+                let _ = std::fs::write(&off, b"1");
+            }
+            sponsor_settings_xml(state).into_bytes()
         }
         "/thumb" => {
             let Some(target) = param("u") else {
@@ -824,7 +1051,18 @@ fn handle(
             }
             format!("<MediaContainer><Signin state=\"{state}\"/></MediaContainer>").into_bytes()
         }
-        "/:/timeline" | "/timeline" => b"<MediaContainer/>".to_vec(),
+        "/:/timeline" | "/timeline" => {
+            if let (Some(id), Some(t)) = (
+                param("ratingKey"),
+                param("time").and_then(|v| v.parse::<i64>().ok()),
+            ) {
+                let dur = param("duration")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0);
+                save_position(state, &id, t, dur);
+            }
+            b"<MediaContainer/>".to_vec()
+        }
         route if route.starts_with("/prepare/") => {
             let id = route.trim_start_matches("/prepare/").to_string();
             if id.len() == 11 {
@@ -847,11 +1085,16 @@ fn handle(
             let max_height: i32 = param("max")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(1080);
+            let sb_agent = Arc::clone(&agent);
+            let sb_id = id.clone();
+            let sb_state = state.clone();
+            let sb_handle = thread::spawn(move || sponsor_xml(&sb_agent, &sb_id, &sb_state));
             let token = auth::access_token(&agent).ok().flatten();
             let token = token.as_ref().map(|access| access.token.as_str());
             let Some((video, audio)) = resolve_cached(&agent, state, &id, max_height, token) else {
                 return empty(stream, 502);
             };
+            let skips = sb_handle.join().unwrap_or_default();
             let token = format!("{:x}", fnv(&id) ^ std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.subsec_nanos() as u64)
@@ -861,13 +1104,51 @@ fn handle(
                 .unwrap()
                 .insert(token.clone(), (video, audio.clone()));
             let xml = format!(
-                "<MediaContainer><Play video=\"/v/{token}\"{}/></MediaContainer>",
+                "<MediaContainer><Play video=\"/v/{token}\"{}/>{skips}</MediaContainer>",
                 match a_of(&audio) {
                     Some(_) => format!(" audio=\"/a/{token}\""),
                     None => String::new(),
                 }
             );
             xml.into_bytes()
+        }
+        "/playlists" => {
+            let token = auth::access_token(&agent).ok().flatten();
+            let token = token.as_ref().map(|access| access.token.as_str());
+            let mut pls = Vec::new();
+            for bid in ["FEplaylist_aggregation", "FElibrary"] {
+                if let Ok(data) = browse(&agent, bid, token) {
+                    collect_playlists(&data, &mut pls);
+                }
+                if !pls.is_empty() { break; }
+            }
+            if pls.is_empty() {
+                pls.push(("VLWL".into(), "Смотреть позже".into(), String::new()));
+                pls.push(("VLLL".into(), "Понравившиеся".into(), String::new()));
+            }
+            playlists_xml(&pls).into_bytes()
+        }
+        "/playlist" => {
+            let pid = param("id").unwrap_or_else(|| "VLWL".into());
+            let bid = if pid.starts_with("VL") || pid.starts_with("FE") {
+                pid
+            } else {
+                format!("VL{pid}")
+            };
+            let token = auth::access_token(&agent).ok().flatten();
+            let token = token.as_ref().map(|access| access.token.as_str());
+            match browse(&agent, &bid, token) {
+                Ok(data) => {
+                    let mut items = Vec::new();
+                    collect(&data, &mut items);
+                    list_xml(&items, state).into_bytes()
+                }
+                Err(error) => format!(
+                    "<MediaContainer><Directory title=\"{}\" key=\"/playlists\"/></MediaContainer>",
+                    escape(&format!("Ошибка: {error}"))
+                )
+                .into_bytes(),
+            }
         }
         _ => {
             let token = auth::access_token(&agent).ok().flatten();
@@ -883,7 +1164,7 @@ fn handle(
                         let mut items = Vec::new();
                         collect(&data, &mut items);
                         if !items.is_empty() {
-                            return respond(stream, 200, "text/xml; charset=utf-8", list_xml(&items).as_bytes());
+                            return respond(stream, 200, "text/xml; charset=utf-8", list_xml(&items, state).as_bytes());
                         }
                         browse(&agent, "FEmusic_library_landing", token)
                     }
@@ -900,7 +1181,7 @@ fn handle(
                 Ok(data) => {
                     let mut items = Vec::new();
                     collect(&data, &mut items);
-                    list_xml(&items).into_bytes()
+                    list_xml(&items, state).into_bytes()
                 }
                 Err(error) => {
                     let xml = format!(
@@ -945,6 +1226,96 @@ fn respond(mut stream: TcpStream, status: u16, kind: &str, body: &[u8]) -> std::
     stream.write_all(body)
 }
 
+/// googlevideo throttles an open-ended Range ("bytes=N-") to about twice the bitrate
+/// (~30 KB/s for 128 kb/s audio), while bounded ranges of a few MB arrive at full speed
+/// (measured 1.9-2.9 MB/s). After a seek or a resumed start the player then fell 90 s and
+/// more behind and dropped all the late audio (silence). So the upstream is read in
+/// bounded chunks and stitched into the one response the player asked for.
+const UPSTREAM_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// "bytes=S-" / "bytes=S-E" -> (S, Some(E)); None for anything else (suffix ranges, lists).
+fn parse_range(range: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let Some(range) = range else { return Some((0, None)) };
+    let spec = range.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim();
+    if end.is_empty() {
+        return Some((start, None));
+    }
+    let end = end.parse::<u64>().ok()?;
+    (end >= start).then_some((start, Some(end)))
+}
+
+/// "bytes a-b/total" -> total
+fn content_range_total(value: &str) -> Option<u64> {
+    value.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
+fn upstream_get(agent: &ureq::Agent, upstream: &str, range: &str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    agent
+        .get(upstream)
+        .header("User-Agent", TV_UA)
+        .header("Accept-Encoding", "identity")
+        .header("Range", range)
+        .call()
+}
+
+/// Reads [pos, end] from the upstream as a sequence of bounded Range requests.
+struct ChunkedUpstream {
+    agent: ureq::Agent,
+    upstream: String,
+    pos: u64,
+    end: u64,
+    current: Option<Box<dyn Read + Send>>,
+}
+
+impl Read for ChunkedUpstream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.pos > self.end {
+                return Ok(0);
+            }
+            if self.current.is_none() {
+                let last = (self.pos + UPSTREAM_CHUNK - 1).min(self.end);
+                let mut attempt = 0;
+                let response = loop {
+                    match upstream_get(&self.agent, &self.upstream, &format!("bytes={}-{last}", self.pos)) {
+                        Ok(r) if r.status().as_u16() == 206 => break r,
+                        Ok(r) if attempt >= 2 => {
+                            return Err(std::io::Error::other(format!("upstream chunk status {}", r.status())));
+                        }
+                        Err(e) if attempt >= 2 => return Err(std::io::Error::other(e.to_string())),
+                        _ => attempt += 1,
+                    }
+                };
+                self.current = Some(Box::new(response.into_body().into_reader()));
+            }
+            let reader = self.current.as_mut().unwrap();
+            match reader.read(buf) {
+                Ok(0) => {
+                    /* a chunk ended (short or complete): continue from where it stopped */
+                    self.current = None;
+                    continue;
+                }
+                Ok(n) => {
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(e) => {
+                    /* a dropped chunk is asked again from the current position */
+                    self.current = None;
+                    eprintln!("[yt-proxy] chunk read error at {}: {e}", self.pos);
+                    continue;
+                }
+            }
+        }
+    }
+}
+
 fn proxy_body(
     mut stream: TcpStream,
     agent: &ureq::Agent,
@@ -953,11 +1324,19 @@ fn proxy_body(
     is_video: bool,
     range: Option<&str>,
 ) -> std::io::Result<()> {
+    let parsed = if method == "HEAD" { None } else { parse_range(range) };
+    /* the first request is already bounded; the rest of the body follows in chunks */
+    let first_range = parsed.map(|(start, end)| {
+        let last = start + UPSTREAM_CHUNK - 1;
+        format!("bytes={start}-{}", end.map_or(last, |e| e.min(last)))
+    });
     let mut call = agent
         .get(upstream)
         .header("User-Agent", TV_UA)
         .header("Accept-Encoding", "identity");
-    if let Some(range) = range {
+    if let Some(first) = &first_range {
+        call = call.header("Range", first);
+    } else if let Some(range) = range {
         call = call.header("Range", range);
     } else if method == "HEAD" {
         call = call.header("Range", "bytes=0-0");
@@ -969,36 +1348,79 @@ fn proxy_body(
             return respond(stream, 502, "text/plain", body.as_bytes());
         }
     };
-    let status = response.status().as_u16();
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status,
-        response.status().canonical_reason().unwrap_or("Unknown")
-    );
-    for name in ["content-type", "content-length", "content-range"] {
-        if let Some(value) = response.headers().get(name).and_then(|value| value.to_str().ok()) {
-            let title = match name {
-                "content-type" => "Content-Type",
-                "content-length" => "Content-Length",
-                _ => "Content-Range",
-            };
-            head.push_str(&format!("{title}: {value}\r\n"));
+    let upstream_status = response.status().as_u16();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_type = header("content-type");
+    let total = header("content-range").as_deref().and_then(content_range_total);
+    /* chunked only when the upstream honoured the bounded range and told the length */
+    let chunked = match (parsed, total) {
+        (Some((start, _)), Some(total)) if upstream_status == 206 && start < total => {
+            let (start, end) = parsed.unwrap();
+            Some((start, end.map_or(total - 1, |e| e.min(total - 1)), total))
         }
+        _ => None,
+    };
+    let mut head;
+    let length;
+    if let Some((start, end, total)) = chunked {
+        let status = if range.is_some() { 206 } else { 200 };
+        head = format!(
+            "HTTP/1.1 {status} {}\r\n",
+            if status == 206 { "Partial Content" } else { "OK" }
+        );
+        if let Some(ct) = &content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\n", end - start + 1));
+        if status == 206 {
+            head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+        }
+        length = Some(end - start + 1);
+    } else {
+        head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            upstream_status,
+            response.status().canonical_reason().unwrap_or("Unknown")
+        );
+        for name in ["content-type", "content-length", "content-range"] {
+            if let Some(value) = header(name) {
+                let title = match name {
+                    "content-type" => "Content-Type",
+                    "content-length" => "Content-Length",
+                    _ => "Content-Range",
+                };
+                head.push_str(&format!("{title}: {value}\r\n"));
+            }
+        }
+        length = header("content-length").and_then(|value| value.parse::<u64>().ok());
     }
     head.push_str("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    if method == "HEAD" || status == 416 {
+    if method == "HEAD" || upstream_status == 416 {
         return Ok(());
     }
+    let status = if chunked.is_some() { 206 } else { upstream_status };
     let open_range = range.is_none_or(|r| r.ends_with('-'));
     let from_start = range.is_none() || range == Some("bytes=0-");
     let prebuffer_on = std::env::var("XREAL_YT_PREBUFFER").as_deref() != Ok("0");
-    let length = response
-        .headers()
-        .get("content-length")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    let body = response.into_body().into_reader();
+    let first: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
+    let body: Box<dyn Read + Send> = match chunked {
+        Some((start, end, _)) => Box::new(ChunkedUpstream {
+            /* the first chunk is in flight; the next request starts where it stops */
+            agent: agent.clone(),
+            upstream: upstream.to_string(),
+            pos: start,
+            end,
+            current: Some(first),
+        }),
+        None => first,
+    };
     if is_video && open_range && matches!(status, 200 | 206) {
         let target = if prebuffer_on
             && from_start
@@ -1025,7 +1447,10 @@ fn proxy_body(
                     break;
                 }
             }
-            Err(_) => break,
+            Err(error) => {
+                eprintln!("[yt-proxy] upstream: {error}");
+                break;
+            }
         }
     }
     Ok(())
