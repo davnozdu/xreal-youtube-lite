@@ -346,11 +346,26 @@ pub struct Access {
 }
 
 pub fn access_token(agent: &ureq::Agent) -> Result<Option<Access>, Box<dyn Error>> {
+    access_token_inner(agent, false)
+}
+
+pub fn force_refresh(agent: &ureq::Agent) -> Result<Option<Access>, Box<dyn Error>> {
+    access_token_inner(agent, true)
+}
+
+fn access_token_inner(agent: &ureq::Agent, force: bool) -> Result<Option<Access>, Box<dyn Error>> {
     let path = state_dir()?.join("oauth.json");
     let Some(mut session) = read_session(&path)? else {
         return Ok(None);
     };
-    if now()?.saturating_add(60) < session.expires_at {
+    let current = now()?;
+    /* Access tokens last ~1 hour. If expires_at is >2 hours in the future, the
+     * system clock jumped backward after NTP sync (e.g. Jan 2027 -> Dec 2026),
+     * so treat the cached token as stale and refresh immediately. */
+    if !force
+        && current.saturating_add(60) < session.expires_at
+        && session.expires_at <= current.saturating_add(7200)
+    {
         return Ok(Some(Access {
             token: session.access_token,
             provider: session.provider,

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 const USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (not Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
 const CHUNK_BYTES: usize = 64 * 1024;
-pub(crate) const STARTUP_BYTES: usize = 1024 * 1024;
-pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
-const READ_AHEAD_CHUNKS: usize = 8;
+pub(crate) const STARTUP_BYTES: usize = 256 * 1024;
+pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_millis(500);
+const READ_AHEAD_CHUNKS: usize = 32;
 
 pub(crate) fn build_agent() -> ureq::Agent {
     let mut config = ureq::Agent::config_builder().http_status_as_error(false);
