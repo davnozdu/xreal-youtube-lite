@@ -1226,6 +1226,96 @@ fn respond(mut stream: TcpStream, status: u16, kind: &str, body: &[u8]) -> std::
     stream.write_all(body)
 }
 
+/// googlevideo throttles an open-ended Range ("bytes=N-") to about twice the bitrate
+/// (~30 KB/s for 128 kb/s audio), while bounded ranges of a few MB arrive at full speed
+/// (measured 1.9-2.9 MB/s). After a seek or a resumed start the player then fell 90 s and
+/// more behind and dropped all the late audio (silence). So the upstream is read in
+/// bounded chunks and stitched into the one response the player asked for.
+const UPSTREAM_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// "bytes=S-" / "bytes=S-E" -> (S, Some(E)); None for anything else (suffix ranges, lists).
+fn parse_range(range: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let Some(range) = range else { return Some((0, None)) };
+    let spec = range.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim();
+    if end.is_empty() {
+        return Some((start, None));
+    }
+    let end = end.parse::<u64>().ok()?;
+    (end >= start).then_some((start, Some(end)))
+}
+
+/// "bytes a-b/total" -> total
+fn content_range_total(value: &str) -> Option<u64> {
+    value.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
+fn upstream_get(agent: &ureq::Agent, upstream: &str, range: &str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    agent
+        .get(upstream)
+        .header("User-Agent", TV_UA)
+        .header("Accept-Encoding", "identity")
+        .header("Range", range)
+        .call()
+}
+
+/// Reads [pos, end] from the upstream as a sequence of bounded Range requests.
+struct ChunkedUpstream {
+    agent: ureq::Agent,
+    upstream: String,
+    pos: u64,
+    end: u64,
+    current: Option<Box<dyn Read + Send>>,
+}
+
+impl Read for ChunkedUpstream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.pos > self.end {
+                return Ok(0);
+            }
+            if self.current.is_none() {
+                let last = (self.pos + UPSTREAM_CHUNK - 1).min(self.end);
+                let mut attempt = 0;
+                let response = loop {
+                    match upstream_get(&self.agent, &self.upstream, &format!("bytes={}-{last}", self.pos)) {
+                        Ok(r) if r.status().as_u16() == 206 => break r,
+                        Ok(r) if attempt >= 2 => {
+                            return Err(std::io::Error::other(format!("upstream chunk status {}", r.status())));
+                        }
+                        Err(e) if attempt >= 2 => return Err(std::io::Error::other(e.to_string())),
+                        _ => attempt += 1,
+                    }
+                };
+                self.current = Some(Box::new(response.into_body().into_reader()));
+            }
+            let reader = self.current.as_mut().unwrap();
+            match reader.read(buf) {
+                Ok(0) => {
+                    /* a chunk ended (short or complete): continue from where it stopped */
+                    self.current = None;
+                    continue;
+                }
+                Ok(n) => {
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(e) => {
+                    /* a dropped chunk is asked again from the current position */
+                    self.current = None;
+                    eprintln!("[yt-proxy] chunk read error at {}: {e}", self.pos);
+                    continue;
+                }
+            }
+        }
+    }
+}
+
 fn proxy_body(
     mut stream: TcpStream,
     agent: &ureq::Agent,
@@ -1234,11 +1324,19 @@ fn proxy_body(
     is_video: bool,
     range: Option<&str>,
 ) -> std::io::Result<()> {
+    let parsed = if method == "HEAD" { None } else { parse_range(range) };
+    /* the first request is already bounded; the rest of the body follows in chunks */
+    let first_range = parsed.map(|(start, end)| {
+        let last = start + UPSTREAM_CHUNK - 1;
+        format!("bytes={start}-{}", end.map_or(last, |e| e.min(last)))
+    });
     let mut call = agent
         .get(upstream)
         .header("User-Agent", TV_UA)
         .header("Accept-Encoding", "identity");
-    if let Some(range) = range {
+    if let Some(first) = &first_range {
+        call = call.header("Range", first);
+    } else if let Some(range) = range {
         call = call.header("Range", range);
     } else if method == "HEAD" {
         call = call.header("Range", "bytes=0-0");
@@ -1250,36 +1348,79 @@ fn proxy_body(
             return respond(stream, 502, "text/plain", body.as_bytes());
         }
     };
-    let status = response.status().as_u16();
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status,
-        response.status().canonical_reason().unwrap_or("Unknown")
-    );
-    for name in ["content-type", "content-length", "content-range"] {
-        if let Some(value) = response.headers().get(name).and_then(|value| value.to_str().ok()) {
-            let title = match name {
-                "content-type" => "Content-Type",
-                "content-length" => "Content-Length",
-                _ => "Content-Range",
-            };
-            head.push_str(&format!("{title}: {value}\r\n"));
+    let upstream_status = response.status().as_u16();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_type = header("content-type");
+    let total = header("content-range").as_deref().and_then(content_range_total);
+    /* chunked only when the upstream honoured the bounded range and told the length */
+    let chunked = match (parsed, total) {
+        (Some((start, _)), Some(total)) if upstream_status == 206 && start < total => {
+            let (start, end) = parsed.unwrap();
+            Some((start, end.map_or(total - 1, |e| e.min(total - 1)), total))
         }
+        _ => None,
+    };
+    let mut head;
+    let length;
+    if let Some((start, end, total)) = chunked {
+        let status = if range.is_some() { 206 } else { 200 };
+        head = format!(
+            "HTTP/1.1 {status} {}\r\n",
+            if status == 206 { "Partial Content" } else { "OK" }
+        );
+        if let Some(ct) = &content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\n", end - start + 1));
+        if status == 206 {
+            head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+        }
+        length = Some(end - start + 1);
+    } else {
+        head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            upstream_status,
+            response.status().canonical_reason().unwrap_or("Unknown")
+        );
+        for name in ["content-type", "content-length", "content-range"] {
+            if let Some(value) = header(name) {
+                let title = match name {
+                    "content-type" => "Content-Type",
+                    "content-length" => "Content-Length",
+                    _ => "Content-Range",
+                };
+                head.push_str(&format!("{title}: {value}\r\n"));
+            }
+        }
+        length = header("content-length").and_then(|value| value.parse::<u64>().ok());
     }
     head.push_str("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
-    if method == "HEAD" || status == 416 {
+    if method == "HEAD" || upstream_status == 416 {
         return Ok(());
     }
+    let status = if chunked.is_some() { 206 } else { upstream_status };
     let open_range = range.is_none_or(|r| r.ends_with('-'));
     let from_start = range.is_none() || range == Some("bytes=0-");
     let prebuffer_on = std::env::var("XREAL_YT_PREBUFFER").as_deref() != Ok("0");
-    let length = response
-        .headers()
-        .get("content-length")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    let body = response.into_body().into_reader();
+    let first: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
+    let body: Box<dyn Read + Send> = match chunked {
+        Some((start, end, _)) => Box::new(ChunkedUpstream {
+            /* the first chunk is in flight; the next request starts where it stops */
+            agent: agent.clone(),
+            upstream: upstream.to_string(),
+            pos: start,
+            end,
+            current: Some(first),
+        }),
+        None => first,
+    };
     if is_video && open_range && matches!(status, 200 | 206) {
         let target = if prebuffer_on
             && from_start
@@ -1306,7 +1447,10 @@ fn proxy_body(
                     break;
                 }
             }
-            Err(_) => break,
+            Err(error) => {
+                eprintln!("[yt-proxy] upstream: {error}");
+                break;
+            }
         }
     }
     Ok(())
